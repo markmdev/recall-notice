@@ -1,0 +1,91 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import worker from "./index.js";
+
+const snapText = await readFile(new URL("../web-data/snapshot.json", import.meta.url), "utf8");
+const snap = JSON.parse(snapText);
+
+function env(available = true) {
+  return {
+    ASSETS: {
+      fetch: async (req) => {
+        const p = new URL(req.url).pathname;
+        if (p === "/snapshot.json" && available) return new Response(snapText, { headers: { "content-type": "application/json" } });
+        return new Response("missing", { status: 404 });
+      },
+    },
+  };
+}
+
+const get = (p, e = env()) => worker.fetch(new Request(`https://demo.example${p}`), e);
+const post = (p, body, e = env()) =>
+  worker.fetch(new Request(`https://demo.example${p}`, { method: "POST", body: JSON.stringify(body) }), e);
+
+test("board, results and decisions are served from the recorded snapshot", async () => {
+  const board = await get("/api/board");
+  assert.equal(board.status, 200);
+  assert.equal(board.headers.get("x-recall-notice-mode"), "recorded");
+  const b = await board.json();
+  assert.equal(b.mode, "recorded");
+  assert.equal(b.cards.length, snap.board.cards.length);
+  const id = b.cards[0].decision_id;
+  assert.equal((await (await get(`/api/decisions/${encodeURIComponent(id)}`)).json()).card.decision_id, id);
+  assert.equal((await get("/api/decisions/nope")).status, 404);
+  assert.deepEqual((await (await get("/api/results")).json()).precision, snap.results.precision);
+});
+
+test("recall and simulation are replays labelled recorded", async () => {
+  const r = await (await post("/api/recalls", { recall: "HOOK-58@3" })).json();
+  assert.equal(r.mode, "recorded");
+  assert.equal(r.replayed, true);
+  assert.ok(r.sweep.length > 0 && r.sweep.every((x) => x.recall_id === r.recall.recall_id));
+  assert.equal((await post("/api/recalls", { recall: "NOPE@9" })).status, 404);
+  const s = await (await post("/api/simulate-post-recall", { ticket: "HOOK-61", tool: "codex" })).json();
+  assert.ok(s.decisions.length > 0 && s.decisions.every((d) => d.card.after_recall));
+  assert.equal((await post("/api/simulate-post-recall", { ticket: "X", tool: "codex" })).status, 422);
+});
+
+test("never answers 500, even with a missing snapshot or a broken body", async () => {
+  const bad = await worker.fetch(new Request("https://demo.example/api/recalls", { method: "POST", body: "{not json" }), env());
+  assert.equal(bad.status, 422);
+  const fresh = await import(`./index.js?fresh=${Date.now()}`);
+  const gone = await fresh.default.fetch(new Request("https://demo.example/api/board"), env(false));
+  assert.equal(gone.status, 503);
+  const broken = await worker.fetch(new Request("https://demo.example/"), { ASSETS: { fetch: async () => { throw new Error("x"); } } });
+  assert.equal(broken.status, 503);
+});
+
+test("/ and /results both serve the single-page shell", async () => {
+  const shell = { ASSETS: { fetch: async (req) => new Response(new URL(req.url).pathname === "/" ? "<!doctype html>shell" : "missing", { status: new URL(req.url).pathname === "/" ? 200 : 404 }) } };
+  for (const p of ["/", "/results", "/results/"]) {
+    const r = await get(p, shell);
+    assert.equal(r.status, 200, p);
+    assert.equal(await r.text(), "<!doctype html>shell");
+  }
+});
+
+const contract = JSON.parse(await readFile(new URL("../tests/api_contract.json", import.meta.url), "utf8"));
+
+test("the Worker honours the shared API contract", async () => {
+  const shellAndSnap = {
+    ASSETS: {
+      fetch: async (req) => {
+        const p = new URL(req.url).pathname;
+        if (p === "/snapshot.json") return new Response(snapText, { headers: { "content-type": "application/json" } });
+        if (p === "/") return new Response('<!doctype html><script type="module" src="/js/app.js"></script>', { headers: { "content-type": "text/html" } });
+        return new Response("missing", { status: 404 });
+      },
+    },
+  };
+  for (const c of contract) {
+    const init = { method: c.method };
+    if ("raw" in c) init.body = c.raw;
+    else if ("body" in c) init.body = JSON.stringify(c.body);
+    const res = await worker.fetch(new Request(`https://demo.example${c.path}`, init), shellAndSnap);
+    const label = `${c.method} ${c.path} ${"raw" in c ? c.raw : JSON.stringify(c.body ?? "")}`;
+    assert.equal(res.status, c.status, label);
+    if (c.page) assert.match(await res.text(), /src="\/js\/app\.js"/, label);
+    else if (c.mode) assert.equal((await res.json()).mode, c.mode, label);
+  }
+});

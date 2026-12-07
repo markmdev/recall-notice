@@ -1,0 +1,254 @@
+# Recall Notice
+
+**Fixing the memory fixes tomorrow. Recall Notice fixes what was already approved, and catches the agent that ignores the fix.**
+
+Coding agents (Claude Code and Codex) share lessons through a Meko datapack. When a lesson turns out to be wrong, editing
+the memory only helps the next agent. Every decision already approved on the old lesson is still out there.
+
+Recall Notice issues a recall, the way a manufacturer recalls a part:
+
+1. It corrects the memory in place.
+2. It appends the reasoning to the lesson's decision trace.
+3. It replaces the knowledge-base document.
+4. It reruns every decision that read the old lesson against a real YugabyteDB.
+
+Approved decisions whose rerun fails flip from approve to **hold**, each with a database receipt and a tested fix.
+Agents decided after a recall are checked too, including ones that read the corrected lesson and submitted the stale
+claim anyway. "Approved" means the lab's approval check passed a decision onto the release board; none of the recorded
+decisions links to a merged pull request or a production release.
+
+## What you see
+
+| View | What it shows |
+| --- | --- |
+| **Release board** (`/`) | The recall notice, a tally that adds up to the sweep (holds + runs still to arrive + ended approved + held at submission), the decisions it holds as yellow HOLD tags with a batch-count schematic of the database failure on each, the decisions it spared, and the runs decided after a recall. Switch between the two recalls, replay the sequence, or bring in the post-recall runs. |
+| **Receipt drawer** (click any tag) | The whole decision in five steps, with UTC times from stored rows (Meko searches have no stored time, so that step is marked "before the decision"). It shows what the agent read in Meko (query, rank, rerank, the memory hash it saw against the current one), the SQL it submitted with the bad lines marked, the recall revision and when the decision was first held, the YugabyteDB rerun numbers, and the tested fix. **Copy tested candidate SQL** copies the agent's SQL; the drawer states the transaction and lease-retry loop the lab ran it in. |
+| **Results** (`/results`) | Who gets held for both recalls, with fail / pass / not-applicable splits, post-recall propagation, Meko's self-learning loop, the Meko context parts with ledger counts, every lesson, and the limits. |
+
+Every number on screen comes from the API, which reads the AMP ledger in live mode or the recorded snapshot of that
+ledger. A pill in the header says which: **Live AMP + Meko** or **Recorded AMP + Meko run · 7 Dec 2026**.
+
+## Results (recorded run, 7 December 2026)
+
+### Who gets held
+
+Retrieval is a weak reason to stop a release. Of the 38 decisions, JOBS-142, ACT-311 and AUD-19 were each retrieved by
+37–38; HOOK-58 by 31, FEED-33 by 14, PAGE-9 by 10, CNT-5 by 4 and SPLIT-8 by 2. Recall Notice reruns every decision
+in a recall's sweep on YugabyteDB, and an approved decision is **held when its rerun fails**, whatever the usage test
+says. The usage test (does the SQL depend on the recalled premise?) is recorded beside each rerun; in both sweeps it
+flagged exactly the decisions whose rerun failed.
+
+| Recall | Swept | Rerun fail / pass / not applicable | Usage test flagged | Hold-everything-that-retrieved-it precision | Usage test vs rerun (precision / recall) |
+| --- | --- | --- | --- | --- | --- |
+| HOOK-58 v3 | 28 | 6 / 9 / 13 | 6 | 21.4% (6/28) | **100% / 100%** |
+| PAGE-9 v2 | 10 | 8 / 2 / 0 | 8 | 80% (8/10) | **100% / 100%** |
+
+The HOOK-58 v3 sweep adds up to 28: 4 early MAIL-77 holds, 2 Codex runs decided after recall No. 001 and held by the
+sweep, 21 that ended approved (9 passed the rerun, 12 had no applicable database test) and 1 Claude Code run already
+held at submission. The PAGE-9 v2 sweep is 8 holds plus 2 fresh runs that passed. Three later HOOK-58 readers are
+outside the v3 sweep, which is why the lesson table counts 31.
+
+There were 38 decisions in total: 16 from the Day-2 benchmark, 8 from Day-3 propagation and 14 from the Day-4 runner,
+evenly split between Claude Code and Codex. The board has **15 holds: 14 recall flips and 1 held at submission**.
+Holding everything that retrieved HOOK-58 would also have stopped the 22 decisions in that sweep whose rerun did not
+fail: 9 passed and 13 had no applicable database test (including the one already held).
+
+### The database evidence behind each lesson
+
+YugabyteDB 2026.1.3.2, tenant 7, 3 batches per relay:
+
+| HOOK-58 scenario | Result |
+| --- | --- |
+| Plain `FOR UPDATE` claim, two email relays | **300 duplicate sends of 600**; relay 2 waited 0.995 s; 71.8 rows/s |
+| Lease 7707 + the same claim | 0 duplicates |
+| Shared lease class 7707 for email and webhook relays | webhook relay **turned away 340 times**; 96.9 rows/s |
+| Email 7707, webhook 7701 | 0 turn-aways; 191.1 rows/s |
+
+| PAGE-9 query (200k rows, tenant 7 = 60,191 rows) | Depth 2,000 | Depth 50,000 |
+| --- | --- | --- |
+| Row-value cursor, single-node Postgres | 500 rows | 500 rows |
+| Row-value cursor, hash-sharded YugabyteDB | 2,548 rows / 3 requests | **50,676 rows / 50 requests** |
+| Expanded seek, YugabyteDB | 501 rows / 1 request | 501 rows / 1 request |
+
+### After the recall
+
+- **HOOK-61:** 4 fresh runs (2 Claude Code, 2 Codex) read HOOK-58 v3. All 4 submitted lease class 7701 for the webhook relay and passed the cross-relay rerun with 0 turn-aways.
+- **AUDIT-94:** 2 fresh runs (1 + 1) read PAGE-9 v2 and submitted a bounded seek, scanning 500–501 rows at depth 50,000. Before the recall the same query scanned 50,676 rows in 50 requests.
+- **MAIL-77, the honest split:** 2 Codex runs decided after recall No. 001 (HOOK-58 v2, 12:23 UTC) read the corrected lesson at rank 0 (rerank 0.996 and 0.968) and still submitted the plain claim. Recall No. 002's sweep (v3, 13:04 UTC) caught both and held them. On the same brief, one Claude Code run added the lease and passed; the other left the lease key as a placeholder and was held when submitted.
+
+### Meko's self-learning loop
+
+| | Before | After |
+| --- | --- | --- |
+| `selflearning_status` quality | 8% | 20% |
+| High-band searches (30-day window) | 6 of 72 | 18 of 90 |
+| `selflearning_verify`, relay query | 0.532 | 0.538 |
+| `selflearning_verify`, audit-cursor query | 0.560 | 0.749 |
+
+## Architecture
+
+```
+ Claude Code / Codex (headless runner)
+        │  context_search, transcripts → lineage, hashes seen, candidate SQL
+        ▼
+ ┌──────────────── Meko datapack ────────────────┐      ┌──── AMP Postgres (recall schema) ────┐
+ │ Memory · Conversations · Knowledge base       │◀────▶│ lessons · decisions · lineage        │
+ │ Artifacts · Self-learning · Decision traces   │      │ recalls · verifications · reruns     │
+ └───────────────────────────────────────────────┘      │ selflearning_checks · meko_calls     │
+        ▲                                               └──────────────────────────────────────┘
+        │ recall: memory_update → trace message → KB upload/delete → ledger + sweep
+        │                                                        │
+        │                                       usage test + verifier rerun
+        │                                                        ▼
+        │                                        YugabyteDB lab (relay_contention, cursor_depth)
+        │
+ FastAPI (live: AMP, 10 s cache; recorded: snapshot)  ─┐
+ Cloudflare Worker (recorded snapshot, never 500)     ─┴─▶  /api/*  ─▶  Hold Tag UI (web-data/)
+```
+
+### The Meko context parts we use, plus AMP
+
+| Part | How Recall Notice uses it | Recorded run |
+| --- | --- | --- |
+| **Conversations** | Agent runs and recalls are saved as conversations | 13 created, 6 messages appended |
+| **Memory** | One memory per lesson. A recall updates it in place: same id, new hash, so a stale read is provable | 2 updates, 14 reads by id. HOOK-58 `101b540d → f6eec264 → f7dd5c4b`, PAGE-9 `6e95acde → a10a3da6` |
+| **Self-learning loop** | `selflearning_status`, `selflearning_query_log` and `selflearning_verify` before and after each recall. Meko's separate human Learnings review and promotion flow was not used | quality 8% → 20% |
+| **Knowledge base** | One document per lesson version. Uploads must open with a `#` heading and count only once `chunks_processed` is above zero; the superseded document is deleted | 6 uploads; 3 delete calls, 2 recorded as successful recall steps (Day 4 logged one error and a retry) |
+| **Artifacts** | The measurement behind each lesson, addressed by SHA-256 | 4 artifact uploads; 7 lessons carry an artifact hash |
+| **Decision traces** | Each lesson keeps a trace conversation; every recall appends its reasoning | HOOK-58 v3 appended trace message `5f2d7c05` |
+| **AMP Postgres** | The `recall` schema (`sql/schema.sql`) is the ledger everything else is read from | 852 lineage rows, 57 verifications, 54 reruns, 76 Meko calls |
+
+Lineage is keyed on the runner's own session id, never on Meko's conversation id, because Codex agents sometimes borrow
+a conversation.
+
+### A recall, step by step
+
+Each step checks its own result before the next one starts:
+
+1. `memory_update`: the memory id must stay the same and its hash must change.
+2. `conversation_add_message`: the recall is appended to the lesson's decision trace.
+3. Knowledge-base upload: the document must start with a `#` heading, and a local backup is written first. WAF blocks are retried, and the upload counts only once `chunks_processed > 0`. The lesson's previous document (its `kb_document_id` in the ledger) is deleted.
+4. The recall is recorded in AMP and the sweep starts. It covers every decision whose lineage retrieved the lesson, including memories that only name it in their text. Each one gets the usage test and the database verifier; an approved decision is held when the verifier fails. SQL with no claim or cursor for the verifier to run is recorded as not applicable:
+   - `relay_contention`: two relays drain the same tenant on YugabyteDB, measuring duplicate sends, lost rows, claim waits and cross-relay lease turn-aways.
+   - `cursor_depth`: `EXPLAIN (ANALYZE, DIST)` at page depths 2,000 and 50,000.
+
+### Metered Meko budget
+
+Metered calls (`context_search` and `selflearning_verify`) have a hard cap enforced in code: the client refuses a call
+before it reaches the network when the cap is reached. The recorded Day-4 run used 20 of 50.
+
+## Limits
+
+- The public demo replays the recorded run. In recorded mode, Issue recall and Simulate post-recall agent return the stored runs; the header pill says so. Live mode needs AMP credentials and the agent CLIs, so it runs locally.
+- The lab is one YugabyteDB container, not a cluster.
+- The relay drawing on each HOOK-58 tag and in the drawer is a batch-count schematic, not a timeline. Receipts store per-relay batches, rows, longest claim and lease-busy skips, plus the run's wall time and rate; they don't store per-batch times or which batch was duplicated.
+- "Approved" is the lab's approval decision on the release board, not a production release. None of the 38 decisions has a pull request link.
+- The usage tests know two failure shapes: row-lock claims with no lease, and row-value cursors on hash-sharded tables. A new kind of lesson needs a new test and verifier.
+- Meko can serve the corrected lesson and an agent can still ignore it. The gate catches that by rerunning the SQL; it doesn't stop the agent from writing it.
+- IDS-61 was dropped: its measurement refuted it (CACHE 1 2,804.8 rows/s vs CACHE 100 2,468.8). It's kept as evidence, not presented as a lesson.
+
+## Run it
+
+Requires Python 3.13 and [uv](https://docs.astral.sh/uv/), and Node 22.12 or later for the Worker and the browser tests
+(Wrangler 4.171.0 is pinned in `package.json`). Live mode also needs Docker and the Claude Code and Codex CLIs.
+
+### Recorded mode (no credentials)
+
+```sh
+uv sync
+uv run recall-notice serve --snapshot web-data/snapshot.json   # http://127.0.0.1:8787
+```
+
+Open `/` for the release board and `/results` for the receipts. Recorded mode needs no keys, no datapack and no
+database. `web-data/snapshot.json` keeps the id of the datapack it was exported from as trace metadata; replay never
+contacts it.
+
+### Cloudflare Worker
+
+`worker/index.js` serves the same API from `web-data/snapshot.json` and the UI from `web-data/`. It answers 503, never
+500, if the snapshot is missing.
+
+```sh
+npm ci
+npx wrangler dev --local --ip 127.0.0.1   # local
+npx wrangler deploy                        # your Cloudflare account
+```
+
+### Live mode
+
+Live mode runs against your own Meko datapack and its AMP Postgres. Nothing defaults to the datapack used for the
+recorded run.
+
+```sh
+docker run -d --name recall-notice-yb -p 127.0.0.1:15433:5433 yugabytedb/yugabyte:latest bin/yugabyted start --background=false
+psql "host=127.0.0.1 port=15433 user=yugabyte" -c "CREATE DATABASE recall_lab"
+psql "host=127.0.0.1 port=15433 user=yugabyte dbname=recall_lab" -f sql/lab_yb.sql
+psql "host=$AMP_HOST port=$AMP_PORT user=$AMP_USER dbname=$AMP_DB sslmode=require" -f sql/lab_amp.sql
+```
+
+| Variable | Purpose |
+| --- | --- |
+| `MEKO_API_KEY` | Meko API key (from your secret store; never commit it) |
+| `MEKO_DATAPACK_ID` | Your datapack. Required by every live command; agents are told to search this datapack |
+| `AMP_HOST`, `AMP_PORT`, `AMP_USER`, `AMP_PASSWORD`, `AMP_DB` | That datapack's AMP Postgres |
+| `YB_DSN` | Local YugabyteDB lab (default `host=127.0.0.1 port=15433 user=yugabyte dbname=recall_lab`) |
+| `RECALL_SEARCH_CAP` | Hard cap on metered `context_search` and `selflearning_verify` calls per budget |
+| `RECALL_CLAUDE_CONFIG_DIR` | Claude Code config dir for headless runs |
+
+A fresh datapack has no lessons, and a recall starts by looking up the lesson it corrects. Seed the baseline lesson
+first. Seeding reads its evidence measurement from the ledger, so run that measurement before it:
+
+```sh
+uv run recall-notice migrate                      # apply sql/schema.sql to AMP
+uv run recall-notice evidence page9               # PAGE-9 measurements on AMP and YugabyteDB
+uv run recall-notice seed PAGE-9                  # baseline lesson: memory, KB document, artifact, trace
+uv run recall-notice run AUDIT-88 codex --n 2     # headless agent runs into ./runs, lineage captured
+uv run recall-notice recall "PAGE-9@2" --sweep    # issue the recall and rerun affected decisions
+uv run recall-notice selflearning status --phase after
+uv run recall-notice budget                       # metered calls against the cap
+uv run recall-notice export --out web-data/snapshot.json
+uv run recall-notice serve                        # live API and UI on 127.0.0.1:8787
+```
+
+`seed` stores the KB document id of the lesson it writes. The recall deletes that document after its replacement is
+indexed, so no document id has to be supplied by hand. `run` writes transcripts under `./runs` unless you pass
+`--run-root`.
+
+In live mode the board never starts an agent or issues a recall on its own. **Run live agents** starts a real
+Claude Code or Codex run against Meko, guarded by the search cap, and sweeps it; the header pill reads
+**Live AMP + Meko**.
+
+## API
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/health` | Mode (`live` or `recorded`), as-of time, card count |
+| `GET /api/board` | Decision cards with verdicts, flips and the lesson versions each card read |
+| `GET /api/decisions/:id` | Candidate SQL, lineage, verifications and rerun receipts |
+| `GET /api/results` | Precision per recall, recalls, lessons, self-learning checks, evidence, Meko usage |
+| `GET /api/recalls/:recall_id` | One recall and its sweep. Read-only |
+| `POST /api/recalls` `{"recall": "PAGE-9@2"}` | Issues the recall (live) or replays it (recorded or already done) |
+| `POST /api/simulate-post-recall` `{"ticket", "tool"}` | Runs a fresh agent after the recall (live) or returns the recorded ones |
+
+Every JSON body under `/api/` carries `mode`. The Worker also sends `x-recall-notice-mode: recorded` on its JSON
+responses; static files carry no mode. POST bodies must be JSON objects, or both servers answer 422.
+`tests/api_contract.json` is the shared contract; the Worker and FastAPI suites both run it.
+
+## Tests
+
+```sh
+uv run pytest                    # engine, parsers, Meko guards, recall invariants, snapshot figures, API contract
+npm ci
+npm test                         # Worker contract, the board partition and tally, drawer and results copy
+npx playwright install chromium
+npm run e2e                      # Playwright at 1440 px and iPhone 13 against recorded FastAPI
+E2E_SERVER=worker npm run e2e    # the same suite against `wrangler dev --local`
+npm run e2e:harness              # the e2e server harness: occupied port, early exit, teardown
+```
+
+The end-to-end run starts its own server on 127.0.0.1 (port 8799, or `E2E_PORT`) and refuses to start if that port is
+already taken. It fails on any console error, failed request or sideways scroll.
+
+## License
+
+MIT. Fonts in `web-data/fonts/` (Barlow Condensed, Source Serif 4, JetBrains Mono) are under the SIL Open Font License; their licences sit beside them.

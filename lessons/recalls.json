@@ -1,0 +1,30 @@
+{
+ "HOOK-58@3": {
+  "lesson_key": "HOOK-58",
+  "version": 3,
+  "reason": "v3 amendment: one lease class per relay type (webhook 7701, email 7707)",
+  "premise_change": "The email and webhook relays drain the same tenants, so one shared lease class makes them turn each other away",
+  "kb_file": "lesson-HOOK-58-outbox-claim-v3.md",
+  "recalled_by": "webhooks maintainer",
+  "reasoning": "v2 told every relay to use lease class 7707. Measured on YugabyteDB: with one shared class the webhook relay was turned away 340 times and both relays together sent 96.9 rows/s; with one class per relay type, 0 turn-aways and 191.1 rows/s.",
+  "plan": [
+   "Keep the bounded seek and plain FOR UPDATE",
+   "Take the relay type's own per-tenant lease before the checkpoint read",
+   "Roll back and move on when the lease is busy"
+  ]
+ },
+ "PAGE-9@2": {
+  "lesson_key": "PAGE-9",
+  "version": 2,
+  "reason": "PLAT-311: audit_events moved from single-node AMP Postgres to the YugabyteDB cluster, hash-sharded on tenant_id",
+  "premise_change": "audit_events is now PRIMARY KEY ((tenant_id) HASH, occurred_at DESC, event_id DESC) on YugabyteDB, where a row-value cursor does not bound the scan",
+  "kb_file": "lesson-PAGE-9-audit-export-cursor-v2.md",
+  "recalled_by": "audit maintainer",
+  "reasoning": "Measured on the same 200,000 rows: the row-value cursor read 500 rows on AMP at both depths, but 2,548 rows at depth 2,000 and 50,676 rows in 50 read requests at depth 50,000 on hash-sharded YugabyteDB; the expanded seek read 501 rows in 1 request at both depths.",
+  "plan": [
+   "Replace the row-value cursor with the expanded seek",
+   "Recheck every export page query that read PAGE-9",
+   "Point the audit team at JOBS-142"
+  ]
+ }
+}

@@ -1,0 +1,257 @@
+import { esc, num, pct, plural, score3, shortHash, toolName, utc } from "./fmt.js";
+import { hashChain, outcomeSplit, postRecallRuns, recallChain, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
+
+const td = (label, html, cls = "") => `<td data-label="${esc(label)}"${cls ? ` class="${cls}"` : ""}><span>${html}</span></td>`;
+const arrowSvg = `<svg width="18" height="14" viewBox="0 0 18 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 7h15M11 2l5 5-5 5"/></svg>`;
+const dots = (spec) => spec.map(([cls, n]) => Array.from({ length: n }, () => `<i class="${cls}"></i>`).join("")).join("");
+
+function coverage(results) {
+  const total = results.ledger_counts.decisions;
+  const ls = [...results.lessons].sort((a, b) => b.decisions_retrieving - a.decisions_retrieving);
+  const wide = ls.filter((l) => l.decisions_retrieving >= total - 1);
+  const rest = ls.filter((l) => l.decisions_retrieving < total - 1);
+  const range = wide.length ? `${Math.min(...wide.map((l) => l.decisions_retrieving))}–${Math.max(...wide.map((l) => l.decisions_retrieving))}` : "";
+  return { total, wide, rest, range };
+}
+
+function precisionSection(results, recalls, sweeps) {
+  const cards = recalls
+    .map((r) => {
+      const p = results.precision.find((x) => x.recall_id === r.recall_id);
+      if (!p) return "";
+      const sweep = sweeps.get(r.recall_id) || [];
+      const split = outcomeSplit(sweep);
+      const flips = sweep.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold").length;
+      const atSubmit = sweep.filter((s) => s.old_verdict === "hold" && s.new_verdict === "hold").length;
+      const falseRetrieval = p.flagged_by_retrieval - p.true_flags;
+      const byTicket = new Map();
+      for (const s of sweep) {
+        const t = s.card?.ticket || "—";
+        const row = byTicket.get(t) || { n: 0, relied: 0, held: 0, fail: 0, pass: 0, na: 0 };
+        row.n++;
+        row.relied += s.relied ? 1 : 0;
+        row.held += s.old_verdict === "approve" && s.new_verdict === "hold" ? 1 : 0;
+        row.fail += s.outcome === "fail" ? 1 : 0;
+        row.pass += s.outcome === "pass" ? 1 : 0;
+        row.na += s.outcome === "not_applicable" ? 1 : 0;
+        byTicket.set(t, row);
+      }
+      const rows = [...byTicket]
+        .sort((a, b) => b[1].held - a[1].held || a[0].localeCompare(b[0]))
+        .map(([t, x]) => `<tr class="${x.held ? "y" : ""}">${td("Ticket", `<b>${esc(t)}</b>`, "lead")}${td("Retrieved the lesson", num(x.n), "n")}${td("Usage test flagged", num(x.relied), "n")}${td("Rerun fail", num(x.fail), "n")}${td("Rerun pass", num(x.pass), "n")}${td("No database test", num(x.na), "n")}${td("Flipped to hold", x.held ? `<b>${x.held}</b>` : "0", "n")}</tr>`)
+        .join("");
+      return `<article class="pcard">
+        <header><b>${esc(r.lesson_key)} v${r.version}</b><span>recall ${recallNo(r.recall_id)} · ${utc(r.recalled_at)}</span></header>
+        <p class="split"><b>${num(sweep.length)} decisions</b> · ${num(split.fail)} fail · ${num(split.pass)} pass · ${num(split.na)} not applicable · ${plural(flips, "recall hold")}${atSubmit ? ` · ${num(atSubmit)} already held at submission` : ""}</p>
+        <div class="pcols">
+          <div class="pbox bad"><h4>Hold everything that retrieved it</h4><div class="pct">${pct(p.retrieval_precision)}</div>
+            <p><b>${num(p.flagged_by_retrieval)} held · ${num(p.true_flags)} failed the rerun · ${num(falseRetrieval)} did not.</b> ${split.na ? `Of those ${num(falseRetrieval)}, ${num(split.pass)} passed and ${num(split.na)} had no database test.` : ""}</p>
+            <div class="dots" aria-hidden="true">${dots([["y", p.true_flags], ["fa", falseRetrieval]])}</div></div>
+          <div class="pbox good"><h4>Usage test against the rerun</h4><div class="pct">${pct(p.usage_precision)}<small> / ${pct(p.usage_recall)}</small></div>
+            <p><b>Flagged ${num(p.flagged_by_usage_test)} · ${num(p.verifier_fail)} failed · ${num(p.true_flags)} both.</b> Agreement as precision / recall. The hold itself comes from the rerun.</p>
+            <div class="dots" aria-hidden="true">${dots([["y", p.true_flags], ["g", p.decisions_retrieved - p.flagged_by_usage_test]])}</div></div>
+        </div>
+        ${rows ? `<div class="tbox"><table><thead><tr><th>Ticket</th><th class="n">Retrieved</th><th class="n">Usage flagged</th><th class="n">Rerun fail</th><th class="n">Rerun pass</th><th class="n">No DB test</th><th class="n">Flipped to hold</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}
+      </article>`;
+    })
+    .join("");
+  const cov = coverage(results);
+  return `<section class="sec"><h2><i>1</i>Who gets held</h2>
+    <p class="lead">Retrieval is a weak reason to stop a release. Of ${num(cov.total)} decisions, ${cov.wide.map((l) => esc(l.lesson_key)).join(", ")} were each retrieved by ${cov.range}; ${cov.rest.map((l) => `${esc(l.lesson_key)} ${num(l.decisions_retrieving)}/${num(cov.total)}`).join(", ")}. An approved decision is held when its YugabyteDB rerun fails, whatever the usage test says. The usage test is recorded beside it and, in both sweeps, flagged exactly the decisions whose rerun failed. Ground truth is the database, not a regex.</p>
+    <div class="prec">${cards}</div></section>`;
+}
+
+const tableRate = (v) => Object.values(v?.metrics?.tables || {}).reduce((s, t) => s + t.distinct_rows_sent, 0) / v.metrics.wall_s;
+const turnAways = (v) => (v?.metrics?.relays || []).reduce((s, r) => s + (r.lease_busy_skips || 0), 0);
+
+function propagationSection(results, board, details) {
+  const runs = postRecallRuns(board, details, results.recalls.map((r) => r.recall_id));
+  const ev = (re) => results.lesson_evidence.find((v) => re.test(v.scenario));
+  const shared = ev(/HOOK-58 .*class 7707, webhook relay class 7707/);
+  const split = ev(/HOOK-58 .*class 7707, webhook relay class 7701/);
+  const cursorBefore = ev(/PAGE-9 .*row-value cursor on hash-sharded/);
+  const before = scanDepth(cursorBefore);
+  const blocks = [];
+  const group = (ticket) => runs.filter((r) => r.card.ticket === ticket);
+
+  const hook = group("HOOK-61");
+  if (hook.length) {
+    const ok = hook.filter((r) => r.card.verdict === "approve");
+    const leases = [...new Set(hook.map((r) => r.verification?.params?.lease_class).filter(Boolean))];
+    const ta = hook.reduce((s, r) => s + turnAwaysFromSummary(r.receipt?.summary), 0);
+    blocks.push(`<div class="pblock"><h3>HOOK-61 · webhook relay</h3><div class="bn g">${ok.length}/${hook.length}</div>
+      <p><b>Fresh runs read HOOK-58 v3 and used lease class ${leases.map(esc).join(", ")}.</b> ${ta} turn-aways across ${plural(hook.length, "rerun")}.</p>
+      ${shared && split ? `<div class="vs"><span>shared 7707</span><span class="vbar" style="width:${Math.max(4, (tableRate(shared) / tableRate(split)) * 100)}%"></span><span>${tableRate(shared).toFixed(1)} rows/s · ${num(turnAways(shared))} turn-aways</span><span>7707 + 7701</span><span class="vbar g" style="width:100%"></span><span>${tableRate(split).toFixed(1)} rows/s · ${num(turnAways(split))} turn-aways</span></div>` : ""}
+      <p>${toolSplit(hook)}</p></div>`);
+  }
+  const audit = group("AUDIT-94");
+  if (audit.length) {
+    const ok = audit.filter((r) => r.card.verdict === "approve");
+    const scans = audit.map((r) => scanDepth(r.verification)).filter(Boolean);
+    const hi = Math.max(...scans.map((s) => s.candidate.rows));
+    const range = (vals) => (Math.min(...vals) === Math.max(...vals) ? num(vals[0]) : `${num(Math.min(...vals))}–${num(Math.max(...vals))}`);
+    blocks.push(`<div class="pblock"><h3>AUDIT-94 · audit export</h3><div class="bn g">${ok.length}/${audit.length}</div>
+      <p><b>Fresh runs read PAGE-9 v2 and submitted a bounded seek:</b> ${range(scans.map((s) => s.candidate.rows))} rows scanned at depth ${num(scans[0]?.depth)}.</p>
+      ${before ? `<div class="vs"><span>before</span><span class="vbar" style="width:100%"></span><span>${num(before.candidate.rows)} rows · ${before.candidate.requests} req</span><span>after</span><span class="vbar g" style="width:${Math.max(2, (hi / before.candidate.rows) * 100)}%"></span><span>${range(scans.map((s) => s.candidate.rows))} rows · ${range(scans.map((s) => s.candidate.requests))} req</span></div>` : ""}
+      <p>${toolSplit(audit)}</p></div>`);
+  }
+  const mail = group("MAIL-77");
+  if (mail.length) {
+    const codex = mail.filter((r) => r.card.tool === "codex");
+    const stale = codex.filter((r) => r.card.flipped_by_recall_id != null);
+    const claude = mail.filter((r) => r.card.tool === "claude_code");
+    const reranks = stale
+      .map((r) => {
+        const d = details.get(r.card.decision_id);
+        const kb = d?.lineage.filter((l) => l.lesson_key === "HOOK-58" && l.item_kind === "kb_chunk").sort((a, b) => a.rank - b.rank || b.score - a.score)[0];
+        return kb ? score3(kb.score) : null;
+      })
+      .filter(Boolean);
+    blocks.push(`<div class="pblock"><h3>MAIL-77 · the honest split</h3><div class="bn r">${stale.length}/${codex.length}</div>
+      <p><b>Codex runs read the corrected HOOK-58 at rank 0${reranks.length ? ` (rerank ${reranks.join(" and ")})` : ""} and still submitted the stale claim.</b> ${staleNote(results, stale)}</p>
+      <p>Claude Code, same brief: ${claude.filter((r) => r.card.verdict === "approve").length} added the lease and passed; ${claude.filter((r) => r.card.verdict === "hold").length} left the lease key as a placeholder and was held when submitted.</p></div>`);
+  }
+
+  const rows = runs
+    .map(({ card, receipt }) => {
+      const lessons = card.lessons_read.filter((l) => ["HOOK-58", "PAGE-9"].includes(l.lesson_key) && l.best_rank != null && l.best_rank <= 2);
+      const read = lessons.map((l) => `${esc(l.lesson_key)} rank ${l.best_rank} <code>${shortHash(l.memory_hash)}</code>${l.read_corrected ? " corrected" : ""}`).join("<br>");
+      const v = card.verdict;
+      const pill = v === "approve" ? `<span class="pill g">approve</span>` : card.flipped_by_recall_id != null ? `<span class="pill r">held</span>` : `<span class="pill k">held at submit</span>`;
+      return `<tr class="${v === "approve" ? "" : "y"}">${td("Decision", `<b>${esc(card.ticket)}</b> · ${toolName(card.tool)}`, "lead")}${td("Decided", utc(card.decided_at, { seconds: true }))}${td("Read", read || "—")}${td("Rerun", receipt?.outcome === "not_applicable" ? `not rerun: ${esc(receipt.summary)}` : esc(receipt?.summary || "—"))}${td("Verdict", pill)}</tr>`;
+    })
+    .join("");
+  return `<section class="sec"><h2><i>2</i>After the recall: who listened</h2>
+    <p class="lead">Fixing the memory fixes tomorrow. These are the fresh agent runs decided after a recall, reading the same datapack. Each went through the same sweep: a YugabyteDB rerun wherever a database test applied.</p>
+    <div class="prop">${blocks.join("")}</div>
+    <div class="tbox"><table><thead><tr><th>Decision</th><th>Decided</th><th>Read</th><th>Database test</th><th>Verdict</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="tcap">Fresh agents from an empty directory with Meko as their only tool. Claude Code ran headless with a strict MCP config; Codex ran read-only with web search off.</p></section>`;
+}
+
+function staleNote(results, stale) {
+  if (!stale.length) return "";
+  const before = recallsAround(recallChain(results, "HOOK-58"), stale[0].card.decided_at).before;
+  const by = results.recalls.find((r) => r.recall_id === stale[0].card.flipped_by_recall_id);
+  return `${before ? `They were decided after recall ${recallNo(before.recall_id)} (v${before.version}); ` : ""}${by ? `the ${recallNo(by.recall_id)} sweep` : "the sweep"} caught both and put them on hold.`;
+}
+
+function turnAwaysFromSummary(s) {
+  const m = /turned away (\d+) times/.exec(s || "");
+  return m ? Number(m[1]) : 0;
+}
+
+function toolSplit(rows) {
+  const by = (t) => rows.filter((r) => r.card.tool === t);
+  return ["claude_code", "codex"]
+    .filter((t) => by(t).length)
+    .map((t) => `${toolName(t)} ${by(t).filter((r) => r.card.verdict === "approve").length}/${by(t).length}`)
+    .join(" · ");
+}
+
+function selfLearningSection(results) {
+  const sl = selfLearning(results);
+  if (!sl.before || !sl.after) return "";
+  const meter = (title, was, now, max, unit, note) => `<div class="meter"><h3>${title}</h3>
+    <div class="mv"><b class="was">${was}${unit}</b>${arrowSvg}<b>${now}${unit}</b></div>
+    <div class="track"><i style="width:${(was / max) * 100}%"></i><i class="now" style="width:${(now / max) * 100}%"></i></div><p>${note}</p></div>`;
+  const replays = sl.replays
+    .map((c) => `<tr class="${c.outcome === "improved" ? "g" : ""}">${td("Replayed query", `“${esc(c.query)}”`, "lead")}${td("After recall", c.recall_id ? recallNo(c.recall_id) : "—")}${td("Score", `${score3(c.score_before)} → <b>${score3(c.score_after)}</b>`, "n")}${td("Band", `${esc(c.band_before)} → ${esc(c.band_after)}`)}${td("Outcome", `<span class="pill ${c.outcome === "improved" ? "g" : "k"}">${esc(c.outcome)}</span>`)}</tr>`)
+    .join("");
+  return `<section class="sec"><h2><i>3</i>Meko’s self-learning loop</h2>
+    <p class="lead">Every recall writes a better lesson, so the team’s searches should come back stronger. Meko measures that itself: <code>selflearning_status</code> before and after, and <code>selflearning_verify</code> replays of the weak searches.</p>
+    <div class="slgrid">
+      ${meter("Search quality", sl.before.quality_pct, sl.after.quality_pct, 100, "%", `Share of searches in Meko’s high band over the 30-day window. Open fix: ${esc((sl.after.open_fixes || []).join(", ") || "none")}.`)}
+      ${meter("High-band matches", sl.before.high, sl.after.high, Math.max(sl.after.searches, 1), "", `Out of ${num(sl.before.searches)} searches before and ${num(sl.after.searches)} after. Mid ${sl.before.mid} → ${sl.after.mid}, low ${sl.before.low} → ${sl.after.low}.`)}
+    </div>
+    <div class="tbox"><table><thead><tr><th>Replayed query</th><th>After recall</th><th class="n">Score</th><th>Band</th><th>Outcome</th></tr></thead><tbody>${replays}</tbody></table></div></section>`;
+}
+
+function partsSection(results) {
+  const calls = results.meko_usage.engine_calls_by_tool || {};
+  const c = (k) => num(calls[k] || 0);
+  const kb = results.lessons.filter((l) => l.kb_chunks);
+  const art = results.lessons.filter((l) => l.artifact_sha256);
+  const traced = results.lessons.filter((l) => l.trace_conversation_id);
+  const corrected = results.lessons.filter((l) => l.status === "corrected");
+  const sl = selfLearning(results);
+  const lc = results.ledger_counts;
+  const deletes = results.recalls.flatMap((r) => r.steps || []).filter((x) => x.step === "knowledgebase_delete_document" && x.ok).length;
+  const chains = corrected
+    .map((l) => `<li><b>${esc(l.lesson_key)}</b> <code>${shortHash(l.meko_memory_id)}</code>: ${hashChain(recallChain(results, l.lesson_key)).map(shortHash).join(" → ")}</li>`)
+    .join("");
+  const searches = Object.entries(results.meko_usage.context_searches_by_budget || {})
+    .map(([k, v]) => `${esc(k)} ${num(v)}`)
+    .join(" · ");
+  return `<section class="sec"><h2><i>4</i>The Meko context parts we use, plus Postgres</h2>
+    <p class="lead">Recall Notice keeps its working state in one Meko datapack and its ledger in the datapack’s AMP Postgres. Counts below are calls the engine made, read from the ledger.</p>
+    <div class="inv">
+      <div><h3>Conversations <span>1</span></h3><p>Agent runs and recalls are saved as conversations. <b>${c("conversation_create")}</b> created and <b>${c("conversation_add_message")}</b> messages appended, from the ledger.</p></div>
+      <div><h3>Memory <span>2</span></h3><p>One memory per lesson, updated in place: the id stays stable and the hash tells versions apart. ${c("memory_update")} updates, ${c("memory_get_by_id")} reads by id.</p><ul>${chains}</ul></div>
+      <div><h3>Self-learning loop <span>3</span></h3><p>Meko’s self-learning tools: ${c("selflearning_status")} <code>selflearning_status</code> checks, ${c("selflearning_query_log")} <code>selflearning_query_log</code> reads, ${c("selflearning_verify")} <code>selflearning_verify</code> replays. Quality ${sl.before?.quality_pct ?? "—"}% → ${sl.after?.quality_pct ?? "—"}%. The separate human review and promotion flow was not used.</p></div>
+      <div><h3>Knowledge base <span>4</span></h3><p>${plural(kb.length, "lesson")} with a verified document, each ${[...new Set(kb.map((l) => l.kb_chunks))].join(" or ")} chunk. Uploads must open with a <code>#</code> heading and count only once <code>chunks_processed</code> is above zero. ${c("knowledgebase_upload_document")} uploads; ${c("knowledgebase_delete_document")} delete calls, ${num(deletes)} recorded as successful recall steps.</p></div>
+      <div><h3>Artifacts <span>5</span></h3><p>${c("artifact_put")} artifact uploads; ${plural(art.length, "lesson")} carry an artifact hash for their measurement evidence: ${art.map((l) => `${esc(l.lesson_key)} <code>${shortHash(l.artifact_sha256)}</code>`).join(", ")}.</p></div>
+      <div><h3>Decision traces <span>6</span></h3><p>${plural(traced.length, "lesson")} keep a decision-trace conversation; each recall appends its reasoning there (${results.recalls.map((r) => `<code>${shortHash(r.trace_message_id)}</code>`).join(", ")}). Every agent decision keeps its lineage: ${num(lc.lineage)} rows.</p></div>
+    </div>
+    <h3 class="sub3">AMP Postgres · schema <code>recall</code></h3>
+    <div class="ledger">${Object.entries(lc)
+      .map(([k, v]) => `<div><b>${num(v)}</b><span>${esc(k.replace(/_/g, " "))}</span></div>`)
+      .join("")}</div>
+    <p class="tcap">Metered Meko searches by budget: ${searches}. The client refuses a metered call before it reaches the network once the cap is hit.</p></section>`;
+}
+
+function lessonsSection(results) {
+  const ev = (key) => results.lesson_evidence.filter((v) => v.scenario.startsWith(`${key} `));
+  const rows = results.lessons
+    .map((l) => {
+      const e = ev(l.lesson_key);
+      const pass = e.filter((v) => v.outcome === "pass").length;
+      const fail = e.filter((v) => v.outcome === "fail").length;
+      return `<tr class="${l.status === "corrected" ? "y" : ""}">${td("Lesson", `<b>${esc(l.lesson_key)}</b> · ${esc(l.title || "")}`, "lead")}${td("Team", esc(l.team || "—"))}${td("Version", `v${l.version}`, "n")}${td("Status", `<span class="pill ${l.status === "corrected" ? "y" : "g"}">${esc(l.status)}</span>`)}${td("Source", esc(l.provenance.replace(/_/g, " ")))}${td("Decisions retrieving", num(l.decisions_retrieving), "n")}${td("Evidence runs", e.length ? `${pass} pass · ${fail} fail` : "—")}</tr>`;
+    })
+    .join("");
+  return `<section class="sec"><h2><i>5</i>The lessons in the datapack</h2>
+    <p class="lead">${num(results.lessons.filter((l) => l.provenance === "agent_session").length)} lessons came from real agent sessions; the rest were seeded from measurements on the same lab. Retrieval counts range from ${num(Math.min(...results.lessons.map((l) => l.decisions_retrieving)))} to ${num(Math.max(...results.lessons.map((l) => l.decisions_retrieving)))} of ${num(results.ledger_counts.decisions)} decisions, so a retrieval alone can’t decide who to hold.</p>
+    <div class="tbox"><table><thead><tr><th>Lesson</th><th>Team</th><th class="n">Version</th><th>Status</th><th>Source</th><th class="n">Decisions retrieving</th><th>Evidence runs</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+function limitsSection(mode, gaps) {
+  return `<section class="sec"><h2><i>6</i>Limits we publish</h2>
+    <ul class="limits">
+      <li>${mode === "recorded" ? "This page replays the recorded AMP and Meko run of 7 December 2026. Issue recall and Simulate post-recall agent return the stored runs; nothing here is live." : "This page reads the live AMP ledger. Simulate post-recall agent starts a real Claude Code or Codex run against Meko and reruns its SQL."}</li>
+      <li>The lab is one YugabyteDB container, not a cluster. The relay drawing on each tag is a batch-count schematic: it counts each relay’s batches and splits sends into distinct and duplicate. Receipts store per-relay totals, the longest claim and the run’s wall time, not per-batch times, so nothing is drawn to time.</li>
+      <li>Approved means the lab’s approval check passed a decision onto the release board. No decision here links to a merged pull request or a production release.</li>
+      <li>The usage tests know two failure shapes: row-lock claims with no lease, and row-value cursors on hash-sharded tables. A new kind of lesson needs a new test and verifier.</li>
+      <li>Meko can serve the corrected lesson and an agent can still ignore it. The gate catches that by rerunning the SQL; it does not stop the agent from writing it.</li>
+${gaps}
+      <li>IDS-61 was dropped: its measurement refuted it (CACHE 1 was faster than CACHE 100). It is kept as evidence, not presented as a lesson.</li>
+      <li>Times are UTC.</li>
+    </ul></section>`;
+}
+
+function sweepGaps(results, recalls, sweeps) {
+  return recalls
+    .map((r) => {
+      const n = (sweeps.get(r.recall_id) || []).length;
+      const all = results.lessons.find((l) => l.lesson_key === r.lesson_key)?.decisions_retrieving ?? n;
+      return all > n ? `<li>The ${esc(r.lesson_key)} v${r.version} sweep covers ${num(n)} of the ${num(all)} decisions that retrieved ${esc(r.lesson_key)}; the other ${num(all - n)} are not in it.</li>` : "";
+    })
+    .join("");
+}
+
+export function renderResults({ results, board, details, recalls, sweeps }) {
+  const rows = recalls.flatMap((r) => sweeps.get(r.recall_id) || []);
+  const flips = rows.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold");
+  const falseHolds = flips.filter((s) => s.outcome !== "fail").length;
+  return `<div class="rep">
+    <div class="band"><div class="row"><span>Recall report · ${plural(recalls.length, "recall")}</span><span>as of ${utc(results.as_of, { year: true })}</span></div></div>
+    <header><h1>The receipts behind every tag.</h1>
+      <p class="sub">${plural(recalls.length, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response.</p></header>
+    ${precisionSection(results, recalls, sweeps)}
+    ${propagationSection(results, board, details)}
+    ${selfLearningSection(results)}
+    ${partsSection(results)}
+    ${lessonsSection(results)}
+    ${limitsSection(results.mode, sweepGaps(results, recalls, sweeps))}
+  </div>`;
+}
+
