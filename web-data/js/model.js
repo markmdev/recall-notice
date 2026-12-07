@@ -1,4 +1,4 @@
-import { parseTime } from "./fmt.js";
+import { parseTime, pct } from "./fmt.js";
 
 const byTime = (key) => (a, b) => (parseTime(key(a))?.getTime() ?? 0) - (parseTime(key(b))?.getTime() ?? 0) || String(a.decision_id ?? "").localeCompare(String(b.decision_id ?? ""));
 
@@ -209,4 +209,46 @@ export function postRecallRuns(board, details, recallIds) {
       return { card: c, receipt, verification: v };
     })
     .sort((a, b) => a.card.ticket.localeCompare(b.card.ticket) || byTime((x) => x.card.decided_at)(a, b));
+}
+
+export function guardedClaim(sql) {
+  const lease = /pg_try_advisory_xact_lock\s*\(\s*(\d+)\s*,\s*\$1\s*\)/i.exec(sql || "")?.[1];
+  const claim = String(sql || "").split(";").map((s) => s.trim()).find((s) => /\bFOR\s+UPDATE\b/i.test(s) && /\bFROM\s+(email_outbox|webhook_outbox)\b/i.test(s));
+  if (!lease || !claim || !/\$2\b/.test(claim) || !/\$3\b/.test(claim) || !/\bWHERE\s/i.test(claim)) return null;
+  const table = /\bFROM\s+(email_outbox|webhook_outbox)\b/i.exec(claim)[1].toLowerCase();
+  const gate = `(SELECT pg_try_advisory_xact_lock(${lease}, $1))`;
+  return `BEGIN;
+SELECT ck_ts, ck_id
+FROM relay_state
+WHERE relay_table = '${table}' AND tenant_id = $1
+  AND pg_try_advisory_xact_lock(${lease}, $1);
+${claim.replace(/\bWHERE\s+/i, `WHERE ${gate}\n  AND `)};
+UPDATE relay_state
+SET ck_ts = $4, ck_id = $5
+WHERE relay_table = '${table}' AND tenant_id = $1
+  AND ${gate};
+COMMIT;
+`;
+}
+
+export function baselineOf(rows, recall) {
+  const pre = rows.filter((r) => at(r.card.decided_at) <= at(recall.recalled_at));
+  const fail = (xs) => xs.filter((r) => r.outcome === "fail").length;
+  return { swept: rows.length, sweptFail: fail(rows), pre: pre.length, preFail: fail(pre) };
+}
+
+export const baselineText = (b) =>
+  `${pct(b.sweptFail / b.swept)} (${b.sweptFail}/${b.swept} swept; ${b.pre ? `${((b.preFail / b.pre) * 100).toFixed(1)}%` : "—"}, ${b.preFail}/${b.pre} pre-recall)`;
+
+export function chunkVersion(results, details, lessonKey, itemId) {
+  const seen = [...details.values()]
+    .filter((d) => d.lineage.some((l) => l.item_id === itemId))
+    .map((d) => d.card.decided_at)
+    .sort((a, b) => at(a) - at(b));
+  if (!seen.length) return null;
+  const chain = recallChain(results, lessonKey);
+  const before = chain.filter((r) => at(r.recalled_at) < at(seen[0])).at(-1);
+  const version = before ? before.version : chain[0] ? chain[0].version - 1 : 1;
+  const current = chain.at(-1)?.version ?? version;
+  return { version, current: version === current, firstSeen: seen[0] };
 }

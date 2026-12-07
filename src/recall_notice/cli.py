@@ -119,6 +119,22 @@ def cmd_selflearning(a, s):
                 "top": [(t.get("kind"), t.get("id"), round(t.get("score") or 0, 4)) for t in v.top_results[:3]]})
 
 
+def cmd_check_sql(a, s):
+    from .lessons import CATALOG, usage_test
+    sql = Path(a.file).read_text()
+    u = usage_test(a.lesson, sql)
+    out = {"lesson": a.lesson, "file": Path(a.file).name, "relied_on_recalled_premise": u.relied, "test": u.test,
+           "reason": u.reason}
+    failed = u.relied
+    if a.verify:
+        verifier = CATALOG[a.lesson].verifier
+        outcome, metrics, _ = rerun.run_verifier(verifier, sql, s.yb_dsn)
+        out["rerun"] = {"verifier": verifier, "outcome": outcome, "summary": rerun.summarize(verifier, outcome, metrics)}
+        failed = failed or outcome == "fail"
+    _print(out)
+    sys.exit(1 if failed else 0)
+
+
 def cmd_export(a, s):
     from . import snapshot
     st = _store(s)
@@ -178,6 +194,11 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--page", type=int, default=1)
     x.add_argument("--last", default="30d")
     x.set_defaults(fn=cmd_selflearning)
+    x = sub.add_parser("check-sql", help="exit 1 if SQL depends on a recalled premise (and, with --verify, fails the YugabyteDB rerun)")
+    x.add_argument("lesson", choices=["HOOK-58", "PAGE-9"])
+    x.add_argument("file")
+    x.add_argument("--verify", action="store_true")
+    x.set_defaults(fn=cmd_check_sql)
     x = sub.add_parser("export")
     x.add_argument("--out")
     x.set_defaults(fn=cmd_export)

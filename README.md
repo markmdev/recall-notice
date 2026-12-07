@@ -1,6 +1,8 @@
 # Recall Notice
 
-**Fixing the memory fixes tomorrow. Recall Notice fixes what was already approved, and catches the agent that ignores the fix.**
+**When shared agent advice turns out wrong, Recall Notice reopens every approval built on it — and catches any agent that ignores the fix.**
+
+Built 2–7 December 2026 for ContextCon; clean single-commit release branch from local development.
 
 Coding agents (Claude Code and Codex) share lessons through a Meko datapack. When a lesson turns out to be wrong, editing
 the memory only helps the next agent. Every decision already approved on the old lesson is still out there.
@@ -21,9 +23,9 @@ decisions links to a merged pull request or a production release.
 
 | View | What it shows |
 | --- | --- |
-| **Release board** (`/`) | The recall notice, a tally that adds up to the sweep (holds + runs still to arrive + ended approved + held at submission), the decisions it holds as yellow HOLD tags with a batch-count schematic of the database failure on each, the decisions it spared, and the runs decided after a recall. Switch between the two recalls, replay the sequence, or bring in the post-recall runs. |
-| **Receipt drawer** (click any tag) | The whole decision in five steps, with UTC times from stored rows (Meko searches have no stored time, so that step is marked "before the decision"). It shows what the agent read in Meko (query, rank, rerank, the memory hash it saw against the current one), the SQL it submitted with the bad lines marked, the recall revision and when the decision was first held, the YugabyteDB rerun numbers, and the tested fix. **Copy tested candidate SQL** copies the agent's SQL; the drawer states the transaction and lease-retry loop the lab ran it in. |
-| **Results** (`/results`) | Who gets held for both recalls, with fail / pass / not-applicable splits, post-recall propagation, Meko's self-learning loop, the Meko context parts with ledger counts, every lesson, and the limits. |
+| **Release board** (`/`) | The recall notice, a tally that adds up to the sweep (holds + runs still to arrive + ended approved + held at submission) with the count of unverified holds (recall holds without a failing YugabyteDB rerun; 0 in both sweeps), the recall history (No. 001 before No. 002), the decisions it holds as yellow HOLD tags with a batch-count schematic of the database failure on each, the sweep's decisions that were not newly held (passed the rerun, no applicable database test, held at submission), and the runs decided after a recall. **Reset** shows the board before the recall: those decisions as approved, each opening what happened when it was recalled. Switch between the two recalls, replay the sequence, or bring in the post-recall runs. |
+| **Receipt drawer** (click any tag) | A one-sentence **Plain English** summary, then the whole decision in five steps, with UTC times from stored rows (Meko searches have no stored time, so that step is marked "before the decision"). It shows what the agent read in Meko (query, rank, rerank, the memory hash it saw against the current one), the SQL it submitted with the bad lines marked, the recall revision and when the decision was first held, the YugabyteDB rerun scenario (built from the stored verification parameters) and its numbers, and the tested fix. For MAIL-77, **Copy guarded transaction** copies a self-contained transaction (`examples/mail-77-outbox.sql`): a lease-gated checkpoint read, the agent's claim behind the lease, and a lease-gated checkpoint advance, so a relay that loses the lease reads, claims and advances nothing. **Copy agent's raw SQL** copies the candidate exactly as submitted. Pull request links appear on tags and drawers when a decision records one. |
+| **Results** (`/results`) | 3 recalls in AMP, 2 verified on YugabyteDB. Who gets held for both recalls, with fail / pass / not-applicable splits, post-recall propagation, Meko's self-learning loop (including what each replay returned at rank 0), the Meko context parts with ledger counts, every lesson, and the limits. |
 
 Every number on screen comes from the API, which reads the AMP ledger in live mode or the recorded snapshot of that
 ledger. A pill in the header says which: **Live AMP + Meko** or **Recorded AMP + Meko run · 7 Dec 2026**.
@@ -40,7 +42,7 @@ flagged exactly the decisions whose rerun failed.
 
 | Recall | Swept | Rerun fail / pass / not applicable | Usage test flagged | Hold-everything-that-retrieved-it precision | Usage test vs rerun (precision / recall) |
 | --- | --- | --- | --- | --- | --- |
-| HOOK-58 v3 | 28 | 6 / 9 / 13 | 6 | 21.4% (6/28) | **100% / 100%** |
+| HOOK-58 v3 | 28 | 6 / 9 / 13 | 6 | 21.4% (6/28 swept; 25.0%, 6/24 pre-recall) | **100% / 100%** |
 | PAGE-9 v2 | 10 | 8 / 2 / 0 | 8 | 80% (8/10) | **100% / 100%** |
 
 The HOOK-58 v3 sweep adds up to 28: 4 early MAIL-77 holds, 2 Codex runs decided after recall No. 001 and held by the
@@ -80,10 +82,14 @@ YugabyteDB 2026.1.3.2, tenant 7, 3 batches per relay:
 
 | | Before | After |
 | --- | --- | --- |
-| `selflearning_status` quality | 8% | 20% |
-| High-band searches (30-day window) | 6 of 72 | 18 of 90 |
-| `selflearning_verify`, relay query | 0.532 | 0.538 |
-| `selflearning_verify`, audit-cursor query | 0.560 | 0.749 |
+| `selflearning_status` quality: 30-day high-band window share | 8% | 20% |
+| High-band searches in that window | 6 of 72 | 18 of 90 |
+| `selflearning_verify`, relay query (HOOK-58) | 0.532 | 0.538 (+0.006, mid → mid) |
+| `selflearning_verify`, audit-cursor query (PAGE-9) | 0.560 | 0.749 (score up, stale rank 0) |
+
+The 8% → 20% is a window share over a changing query mix, not a controlled recall-only causal lift. The PAGE-9 replay's
+score rose, yet its rank 0 was still the superseded pre-recall chunk (`7cb956c3`). That is why Recall Notice reruns the
+SQL on YugabyteDB instead of trusting retrieval scores alone.
 
 ## Architecture
 
@@ -150,7 +156,8 @@ before it reaches the network when the cap is reached. The recorded Day-4 run us
 ## Run it
 
 Requires Python 3.13 and [uv](https://docs.astral.sh/uv/), and Node 22.12 or later for the Worker and the browser tests
-(Wrangler 4.171.0 is pinned in `package.json`). Live mode also needs Docker and the Claude Code and Codex CLIs.
+(Wrangler 4.171.0 is pinned in `package.json`). Live mode also needs Docker, the `psql` client
+and the Claude Code and Codex CLIs.
 
 ### Recorded mode (no credentials)
 
@@ -180,11 +187,15 @@ Live mode runs against your own Meko datapack and its AMP Postgres. Nothing defa
 recorded run.
 
 ```sh
-docker run -d --name recall-notice-yb -p 127.0.0.1:15433:5433 yugabytedb/yugabyte:latest bin/yugabyted start --background=false
+docker run -d --name recall-notice-yb -p 127.0.0.1:15433:5433 yugabytedb/yugabyte:2026.1.3.2-b1 bin/yugabyted start --background=false
 psql "host=127.0.0.1 port=15433 user=yugabyte" -c "CREATE DATABASE recall_lab"
 psql "host=127.0.0.1 port=15433 user=yugabyte dbname=recall_lab" -f sql/lab_yb.sql
-psql "host=$AMP_HOST port=$AMP_PORT user=$AMP_USER dbname=$AMP_DB sslmode=require" -f sql/lab_amp.sql
+PGPASSWORD="$AMP_PASSWORD" psql "host=$AMP_HOST port=$AMP_PORT user=$AMP_USER dbname=$AMP_DB sslmode=require" -f sql/lab_amp.sql
 ```
+
+The lab image is pinned to the YugabyteDB build the recorded run measured. `psql` doesn't read `AMP_PASSWORD`: pass it
+as `PGPASSWORD` as above, or put the AMP line in `~/.pgpass` (`host:port:dbname:user:password`, mode 600). The
+`recall-notice` commands read `AMP_PASSWORD` themselves.
 
 | Variable | Purpose |
 | --- | --- |
@@ -203,8 +214,11 @@ uv run recall-notice migrate                      # apply sql/schema.sql to AMP
 uv run recall-notice evidence page9               # PAGE-9 measurements on AMP and YugabyteDB
 uv run recall-notice seed PAGE-9                  # baseline lesson: memory, KB document, artifact, trace
 uv run recall-notice run AUDIT-88 codex --n 2     # headless agent runs into ./runs, lineage captured
+uv run recall-notice selflearning status --phase baseline   # quality and high-band share before the recall
+uv run recall-notice selflearning log                       # query log; note the log id of the query to replay
 uv run recall-notice recall "PAGE-9@2" --sweep    # issue the recall and rerun affected decisions
-uv run recall-notice selflearning status --phase after
+uv run recall-notice selflearning status --phase after --recall-id 3
+uv run recall-notice selflearning verify --log-id LOG_ID --recall-id 3   # replay that query; prints score, band and top results
 uv run recall-notice budget                       # metered calls against the cap
 uv run recall-notice export --out web-data/snapshot.json
 uv run recall-notice serve                        # live API and UI on 127.0.0.1:8787
@@ -217,6 +231,32 @@ indexed, so no document id has to be supplied by hand. `run` writes transcripts 
 In live mode the board never starts an agent or issues a recall on its own. **Run live agents** starts a real
 Claude Code or Codex run against Meko, guarded by the search cap, and sweeps it; the header pill reads
 **Live AMP + Meko**.
+
+## Check your own SQL
+
+`check-sql` runs a recalled lesson's usage test on a SQL file. With `--verify` it also reruns the SQL on the YugabyteDB
+lab (`YB_DSN`). It prints a JSON verdict and exits 1 when the SQL depends on the recalled premise or fails the rerun.
+
+```sh
+uv run recall-notice check-sql HOOK-58 examples/mail-77-outbox.sql            # usage test only, no database
+uv run recall-notice check-sql HOOK-58 examples/mail-77-outbox.sql --verify   # plus the YugabyteDB rerun
+```
+
+`examples/mail-77-outbox.sql` is the guarded transaction the MAIL-77 drawer copies. Its rerun: 600 sends, 0 duplicates,
+0 lost. As a pull-request check:
+
+```yaml
+name: recall-check
+on: pull_request
+jobs:
+  check-sql:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run recall-notice check-sql HOOK-58 sql/outbox_claim.sql
+```
 
 ## API
 
@@ -244,6 +284,15 @@ npx playwright install chromium
 npm run e2e                      # Playwright at 1440 px and iPhone 13 against recorded FastAPI
 E2E_SERVER=worker npm run e2e    # the same suite against `wrangler dev --local`
 npm run e2e:harness              # the e2e server harness: occupied port, early exit, teardown
+```
+
+Two suites need a database and skip without one: `RECALL_NOTICE_TEST_PG` (a libpq connection string to a scratch
+Postgres) runs the ledger store against it, and `RECALL_NOTICE_TEST_YB` (the YugabyteDB lab) runs the copied MAIL-77
+transaction with two relays and checks it sends nothing twice.
+
+```sh
+RECALL_NOTICE_TEST_PG="host=127.0.0.1 port=5432 user=postgres dbname=scratch" uv run pytest tests/test_store_pg.py
+RECALL_NOTICE_TEST_YB="host=127.0.0.1 port=15433 user=yugabyte dbname=recall_lab" uv run pytest tests/test_guarded_tx_yb.py
 ```
 
 The end-to-end run starts its own server on 127.0.0.1 (port 8799, or `E2E_PORT`) and refuses to start if that port is

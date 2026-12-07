@@ -127,7 +127,7 @@ class Store:
                 """INSERT INTO reruns (recall_id, decision_id, used_lesson, evidence, old_verdict, new_verdict, verification_id, read_corrected)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (recall_id, decision_id) DO UPDATE SET used_lesson = EXCLUDED.used_lesson, evidence = EXCLUDED.evidence,
-                       new_verdict = EXCLUDED.new_verdict, verification_id = EXCLUDED.verification_id,
+                       old_verdict = EXCLUDED.old_verdict, new_verdict = EXCLUDED.new_verdict, verification_id = EXCLUDED.verification_id,
                        read_corrected = EXCLUDED.read_corrected, rerun_at = now()""",
                 (recall_id, decision_id, used, Jsonb(evidence), old, new, verification_id, read_corrected))
             self.c.execute("UPDATE lineage SET used = %s WHERE decision_id = %s AND lesson_key = %s", (used, decision_id, lesson_key))

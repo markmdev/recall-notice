@@ -1,6 +1,7 @@
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { chromium, devices } from "playwright";
+import { readFile } from "node:fs/promises";
 import { startServer } from "./server.mjs";
 
 const PORT = Number(process.env.E2E_PORT || 8799);
@@ -39,6 +40,9 @@ async function open(name, path, { setup } = {}) {
 }
 
 const phase = (page) => page.evaluate(() => document.body.dataset.phase);
+const GUARDED = await readFile(new URL("../examples/mail-77-outbox.sql", import.meta.url), "utf8");
+const DECK = "When shared agent advice turns out wrong, Recall Notice reopens every approval built on it — and catches any agent that ignores the fix.";
+const counted = (page) => page.waitForFunction(() => !document.querySelector("#board .tally[data-counting]"));
 const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 
 async function settle(page, problems, context) {
@@ -104,13 +108,17 @@ for (const name of Object.keys(VIEWPORTS)) {
       assert.match(await drawer.innerText(), /UTC/);
       const fixId = await drawer.locator(".fixrow code").first().innerText();
       const fix = await (await fetch(`${BASE}/api/decisions/${encodeURIComponent(fixId)}`)).json();
-      assert.equal((await drawer.locator('[data-copy="fix"]').innerText()).trim().toLowerCase(), "copy tested candidate sql");
+      assert.equal((await drawer.locator('[data-copy="fix"]').innerText()).trim().toLowerCase(), "copy guarded transaction");
       const contract = await drawer.locator("p.contract").innerText();
-      for (const s of ["BEGIN", "pg_try_advisory_xact_lock(7707, tenant)", "ROLLBACK", "COMMIT", "not that loop"]) assert.ok(contract.includes(s), `contract missing ${s}`);
+      for (const s of ["BEGIN", "pg_try_advisory_xact_lock(7707, tenant)", "ROLLBACK", "COMMIT"]) assert.ok(contract.includes(s), `contract missing ${s}`);
+      assert.match(await drawer.locator("p.plain").innerText(), /^Plain English: .*300 of 600 emails twice/i);
       assert.match(await drawer.innerText(), /Batch-count schematic/i);
       assert.doesNotMatch(await drawer.locator(".trace svg").first().innerHTML(), />\d+s</);
       await drawer.locator('[data-copy="fix"]').click();
       await drawer.locator('[data-copy="fix"][data-done="1"]').waitFor();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), GUARDED);
+      await drawer.locator('[data-copy="raw"]').click();
+      await drawer.locator('[data-copy="raw"][data-done="1"]').waitFor();
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), fix.candidate_sql.trim() + "\n");
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.body.dataset.open === "0");
@@ -123,7 +131,10 @@ for (const name of Object.keys(VIEWPORTS)) {
       const { page, context, problems } = await open(name, "/results");
       await page.locator("#results .sec").first().waitFor();
       const text = await page.locator("#results").innerText();
-      for (const n of ["21.4%", "80%", "100%", "50,676", "501", "0.996", "0.968", "8%", "20%", "191.1", "96.9", "340", "500–501 rows · 1–2 req", "6 fail · 9 pass · 13 not applicable", "Self-learning loop", "PAGE-9 10/38"]) assert.ok(text.toLowerCase().includes(n.toLowerCase()), `missing ${n}`);
+      for (const n of ["21.4%", "80%", "100%", "50,676", "501", "0.996", "0.968", "8%", "20%", "191.1", "96.9", "340", "500–501 rows · 1–2 req", "6 fail · 9 pass · 13 not applicable", "Self-learning loop", "PAGE-9 10/38", "3 recalls in AMP · 2 verified on YugabyteDB", "Score up · stale rank 0", "7cb956c3", "+0.006 (mid → mid)", "window share", "21.4% (6/28 swept; 25.0%, 6/24 pre-recall)", "01 · Conversations"]) assert.ok(text.toLowerCase().includes(n.toLowerCase()), `missing ${n}`);
+      assert.equal(await page.locator("#deck").isVisible(), false);
+      const waffle = page.locator(".pcard").first().locator(".dots").first();
+      assert.deepEqual([await waffle.locator("i.y").count(), await waffle.locator("i.pass").count(), await waffle.locator("i.na").count()], [6, 9, 13]);
       assert.equal(await page.locator(".views a[aria-current]").innerText(), await page.locator('.views a[href="/results"]').innerText());
       await page.locator('.views a[href="/"]').click();
       await page.waitForURL(`${BASE}/`);
@@ -144,6 +155,7 @@ for (const name of Object.keys(VIEWPORTS)) {
         assert.deepEqual(await read(), pre, `${key} reset`);
         await page.locator('[data-act="issue"]').click();
         await page.waitForFunction(() => document.body.dataset.phase === "recalled");
+        await counted(page);
         assert.deepEqual(await read(), pre, `${key} recalled before Simulate`);
         assert.match(await sum(), new RegExp(`= ${pre[4]} decisions`));
         assert.ok(await page.locator("#board .tally").isVisible());
@@ -239,6 +251,122 @@ for (const name of Object.keys(VIEWPORTS)) {
       await page.waitForTimeout(500);
       assert.equal(await page.locator('.tag.arrive[data-card^="d3_"]').count(), 0);
       assert.equal(await page.locator('.tag.arrive[data-card^="audit-94"]').count(), 2);
+      await settle(page, problems, context);
+    });
+
+    test("the first screen states the product above the controls and gets to the holds fast", async () => {
+      const { page, context, problems } = await open(name, "/");
+      await page.locator(".tag.arrive").first().waitFor();
+      const deck = page.locator("#deck");
+      assert.equal((await deck.innerText()).trim(), DECK);
+      const [d, c, bar] = await Promise.all([deck.boundingBox(), page.locator("#ctl").boundingBox(), page.locator("header.bar").boundingBox()]);
+      assert.ok(d.y >= bar.y + bar.height - 1 && d.y + d.height <= c.y + 1, "deck sits between the top bar and the controls");
+      assert.doesNotMatch(await page.locator(".kicker").innerText(), /fixes what was already approved|reopens every approval/);
+      const vh = page.viewportSize().height;
+      const tally = await page.locator("#board .tally").boundingBox();
+      assert.ok(tally.y + tally.height <= vh, `tally ends at ${tally.y + tally.height}, below the ${vh}px fold`);
+      const tag = await page.locator(".tag.flip").first().boundingBox();
+      assert.ok(tag.y < (name === "iPhone 13" ? 1000 : 900), `first hold tag starts at ${tag.y}`);
+      await settle(page, problems, context);
+    });
+
+    test("Reset shows the board before No. 002 and a green tag opens an approved receipt with a look ahead", async () => {
+      const { page, context, problems } = await open(name, "/?state=pre");
+      assert.equal((await page.locator("#board > .rowhead h2").innerText()).trim().toUpperCase(), "BEFORE RECALL NO. 002 · HOOK-58");
+      assert.match(await page.locator(".notice .hist").innerText(), /No\. 001 \(v2, 12:23 UTC\) first held 4 decisions on the usage test alone/);
+      assert.match(await page.locator(".notice .pre .sub").innerText(), /24 agent decisions had read it by 13:00 UTC; 4 more, decided after the recall, join its sweep/);
+      assert.equal(await page.locator(".mtag.later").count(), 4);
+      const tag = page.locator(".tag.flip").first();
+      assert.match(await tag.locator(".face.ok .state").innerText(), /approved/i);
+      await tag.click();
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      const drawer = page.locator("#drawer");
+      assert.match(await drawer.locator(".state").innerText(), /approved/i);
+      assert.match(await drawer.locator(".phase").innerText(), /before recall no\. 002/i);
+      assert.match(await drawer.innerText(), /What happened when recalled →/i);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.body.dataset.open === "0");
+      await settle(page, problems, context);
+    });
+
+    test("Simulate names what it will do and the rail copy follows the arrivals", async () => {
+      const { page, context, problems } = await open(name, "/?state=pre");
+      const sim = page.locator('[data-act="simulate"]');
+      assert.match(await sim.innerText(), /simulate post-recall codex/i);
+      const waits = page.locator("#board > .rowhead .arr-wait");
+      const arrived = page.locator("#board > .rowhead .arr-in");
+      await sim.click();
+      await page.locator(".tag.arrive").first().waitFor();
+      await page.waitForFunction(() => !document.querySelector('[data-act="simulate"]').disabled);
+      assert.match(await sim.innerText(), /hide post-recall runs/i);
+      assert.equal(await waits.isVisible(), false);
+      assert.match(await arrived.innerText(), /Both post-recall runs are shown on the rail below/);
+      await sim.click();
+      await page.waitForFunction(() => !document.querySelector(".tag.arrive"));
+      assert.match(await sim.innerText(), /simulate post-recall codex/i);
+      assert.equal(await arrived.isVisible(), false);
+      await settle(page, problems, context);
+    });
+
+    test("the hero hold count never runs ahead of the flipping tags", async () => {
+      const { page, context, problems } = await open(name, "/");
+      await page.locator(".tag.arrive").first().waitFor();
+      await page.locator("[data-recall]").filter({ hasText: "PAGE-9" }).click();
+      const samples = [];
+      for (let k = 0; k < 45; k++) {
+        samples.push(await page.evaluate(() => {
+          if (document.body.dataset.phase !== "recalled" || !document.querySelector("#board .notice .post h1")?.textContent.startsWith("PAGE-9")) return null;
+          const flipped = [...document.querySelectorAll("#board .tag.flip .tin")].filter((t) => new DOMMatrixReadOnly(getComputedStyle(t).transform).m11 < 0).length;
+          const tally = document.querySelector("#board .tally");
+          return { hold: Number(tally.querySelector('[data-count="hold"]').textContent), flipped, sum: getComputedStyle(tally.parentElement.querySelector(".sum")).opacity };
+        }));
+        await page.waitForTimeout(50);
+      }
+      const seen = samples.filter(Boolean);
+      assert.ok(seen.some((x) => x.hold > 0 && x.hold < 8), "the count climbs with the flips");
+      for (const x of seen) assert.ok(x.hold <= x.flipped + 1, `tally ${x.hold} ahead of ${x.flipped} flipped tags`);
+      await counted(page);
+      assert.equal(await page.locator('#board [data-count="hold"]').textContent(), "8");
+      await settle(page, problems, context);
+    });
+
+    test("the receipt drawer keeps keyboard focus inside and the board inert", async () => {
+      const { page, context, problems } = await open(name, "/?state=recalled");
+      const tag = page.locator(".tag.flip").first();
+      await tag.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      for (const sel of ["header.bar", "#ctl", "#board", "#deck"]) assert.equal(await page.locator(sel).getAttribute("inert"), "", `${sel} not inert`);
+      for (const key of ["Tab", "Tab", "Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+        await page.keyboard.press(key);
+        assert.ok(await page.evaluate(() => document.querySelector("#drawer").contains(document.activeElement)), `${key} left the drawer`);
+      }
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.body.dataset.open === "0");
+      assert.equal(await page.locator("#board").getAttribute("inert"), null);
+      assert.equal(await page.evaluate(() => document.activeElement?.dataset.card), await tag.getAttribute("data-card"));
+      await settle(page, problems, context);
+    });
+
+    test("arrival and held-at-submission drawers neither scroll sideways nor tuck the flag under the close button", async () => {
+      const { page, context, problems } = await open(name, "/?state=recalled");
+      await page.locator('[data-act="simulate"]').click();
+      await page.locator('.tag.arrive[data-card="d3_postorig_codex"]').waitFor();
+      for (const id of ["d3_postorig_codex", "d3_postorig2_claude"]) {
+        await page.evaluate((x) => document.querySelector(`[data-card="${x}"]`).click(), id);
+        await page.waitForFunction(() => document.body.dataset.open === "1");
+        await page.waitForTimeout(500);
+        const m = await page.evaluate(() => {
+          const d = document.querySelector("#drawer");
+          const box = (el) => el.getBoundingClientRect().toJSON();
+          return { sw: d.scrollWidth, cw: d.clientWidth, flag: box(d.querySelector(".flag")), close: box(d.querySelector(".close")) };
+        });
+        assert.ok(m.sw <= m.cw, `${id}: drawer scrollWidth ${m.sw} > clientWidth ${m.cw}`);
+        const overlap = m.flag.left < m.close.right && m.close.left < m.flag.right && m.flag.top < m.close.bottom && m.close.top < m.flag.bottom;
+        assert.ok(!overlap, `${id}: close button overlaps the flag`);
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => document.body.dataset.open === "0");
+      }
       await settle(page, problems, context);
     });
 

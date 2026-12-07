@@ -46,3 +46,10 @@ def test_normalize_keeps_planner_hints():
 def test_lesson_detection_by_key():
     assert lesson_in_text("# Approved lesson PAGE-9: audit export, see JOBS-142") == "PAGE-9"
     assert lesson_in_text("nothing here") is None
+
+
+def test_sql_that_does_not_match_the_premise_is_described_without_judging_the_advice():
+    r = usage_test("PAGE-9", "SELECT * FROM audit_events WHERE tenant_id = $1 AND occurred_at <= $2 "
+                              "AND (occurred_at < $2 OR event_id < $3) ORDER BY occurred_at DESC LIMIT 500")
+    assert not r.relied
+    assert r.reason == "submitted SQL does not depend on the recalled premise"

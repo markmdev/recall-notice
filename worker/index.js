@@ -40,6 +40,24 @@ function sweepOf(snap, recall) {
   );
 }
 
+export function reconcile(sweep, cards) {
+  const original = new Map(cards.map((c) => [c.decision_id, c.original_verdict]));
+  const count = (old, neu) => sweep.filter((r) => r.old_verdict === old && r.new_verdict === neu).length;
+  const board = { recall_holds: count("approve", "hold"), ended_approved: sweep.filter((r) => r.new_verdict === "approve").length, held_at_submission: count("hold", "hold") };
+  board.total = board.recall_holds + board.ended_approved + board.held_at_submission;
+  const conflicts = sweep.filter((r) => r.old_verdict !== original.get(r.decision_id)).map((r) => r.decision_id).sort();
+  const kept = sweep.filter((r) => r.old_verdict === r.new_verdict).length;
+  const unchanged = ["approve", "hold", "reject"].filter((v) => count(v, v)).map((v) => `${count(v, v)} ${v} → ${v}`).join(", ");
+  let note = `summary kept (${kept}) counts receipts whose verdict did not change: ${unchanged || "none"}.`;
+  if (conflicts.length) {
+    const inConflict = sweep.filter((r) => conflicts.includes(r.decision_id));
+    const moved = [...new Set(inConflict.map((r) => `${r.old_verdict} → ${r.new_verdict}`))].sort().join(", ");
+    const firsts = [...new Set(conflicts.map((id) => original.get(id)))].sort().join(", ");
+    note += ` The board's ${board.ended_approved} ended approved also counts ${conflicts.length} receipts stored as ${moved} (${conflicts.join(", ")}). Their decision rows record ${firsts} as the original verdict. One sweep never turns reject into approve, so each receipt's old verdict is left over from an earlier run of this sweep, before the decision was re-imported; reruns now overwrite it. Both are shown as stored.`;
+  }
+  return { board, summary_kept: kept, verdict_conflicts: conflicts, note };
+}
+
 export async function handleApi(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "");
@@ -59,7 +77,9 @@ export async function handleApi(request, env) {
     const r = path.match(/^\/api\/recalls\/(\d+)$/);
     if (r) {
       const recall = snap.results.recalls.find((x) => x.recall_id === Number(r[1]));
-      return recall ? json({ ...recorded, recall, sweep: sweepOf(snap, recall) }) : json({ detail: "no such recall" }, 404);
+      if (!recall) return json({ detail: "no such recall" }, 404);
+      const sweep = sweepOf(snap, recall);
+      return json({ ...recorded, recall, sweep, reconciliation: reconcile(sweep, snap.board.cards) });
     }
   }
 

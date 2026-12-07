@@ -39,6 +39,7 @@ class SweepResponse(BaseModel):
     mode: str
     recall: dict
     sweep: list[dict]
+    reconciliation: dict
 
 
 class SimulateResponse(BaseModel):
@@ -76,6 +77,27 @@ class Source:
 def _sweep(snap: dict, recall_id: int) -> list[dict]:
     return [{"decision_id": d["card"]["decision_id"], **x} for d in snap["decisions"].values() for x in d["reruns"]
             if x["recall_id"] == recall_id]
+
+
+def reconcile(sweep: list[dict], cards: list[dict]) -> dict:
+    original = {c["decision_id"]: c["original_verdict"] for c in cards}
+    pairs = [(r["old_verdict"], r["new_verdict"]) for r in sweep]
+    count = lambda old, new: sum(1 for p in pairs if p == (old, new))
+    board = {"recall_holds": count("approve", "hold"), "ended_approved": sum(1 for _, new in pairs if new == "approve"),
+             "held_at_submission": count("hold", "hold")}
+    board["total"] = sum(board.values())
+    conflicts = sorted(r["decision_id"] for r in sweep if r["old_verdict"] != original.get(r["decision_id"]))
+    kept = sum(1 for old, new in pairs if old == new)
+    unchanged = ", ".join(f"{n} {v} → {v}" for v in ("approve", "hold", "reject") if (n := count(v, v)))
+    note = f"summary kept ({kept}) counts receipts whose verdict did not change: {unchanged or 'none'}."
+    if conflicts:
+        moved = sorted({f"{r['old_verdict']} → {r['new_verdict']}" for r in sweep if r["decision_id"] in conflicts})
+        note += (f" The board's {board['ended_approved']} ended approved also counts {len(conflicts)} receipts stored as "
+                 f"{', '.join(moved)} ({', '.join(conflicts)}). Their decision rows record "
+                 f"{', '.join(sorted({original[i] for i in conflicts}))} as the original verdict. One sweep never turns reject into "
+                 "approve, so each receipt's old verdict is left over from an earlier run of this sweep, before the decision was "
+                 "re-imported; reruns now overwrite it. Both are shown as stored.")
+    return {"board": board, "summary_kept": kept, "verdict_conflicts": conflicts, "note": note}
 
 
 def _recall_request(key: str) -> recall.RecallRequest:
@@ -121,7 +143,8 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
         recall = next((r for r in s["results"]["recalls"] if r["recall_id"] == recall_id), None)
         if recall is None:
             raise HTTPException(404, "no such recall")
-        return {"mode": src.mode, "recall": recall, "sweep": _sweep(s, recall_id)}
+        sweep = _sweep(s, recall_id)
+        return {"mode": src.mode, "recall": recall, "sweep": sweep, "reconciliation": reconcile(sweep, s["board"]["cards"])}
 
     @app.post("/api/recalls", response_model=RecallResponse)
     def post_recall(body: RecallBody):

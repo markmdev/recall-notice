@@ -1,5 +1,5 @@
 import { esc, num, pct, plural, score3, shortHash, toolName, utc } from "./fmt.js";
-import { hashChain, outcomeSplit, postRecallRuns, recallChain, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
+import { baselineOf, baselineText, chunkVersion, hashChain, outcomeSplit, postRecallRuns, recallChain, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
 
 const td = (label, html, cls = "") => `<td data-label="${esc(label)}"${cls ? ` class="${cls}"` : ""}><span>${html}</span></td>`;
 const arrowSvg = `<svg width="18" height="14" viewBox="0 0 18 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 7h15M11 2l5 5-5 5"/></svg>`;
@@ -45,8 +45,10 @@ function precisionSection(results, recalls, sweeps) {
         <p class="split"><b>${num(sweep.length)} decisions</b> · ${num(split.fail)} fail · ${num(split.pass)} pass · ${num(split.na)} not applicable · ${plural(flips, "recall hold")}${atSubmit ? ` · ${num(atSubmit)} already held at submission` : ""}</p>
         <div class="pcols">
           <div class="pbox bad"><h4>Hold everything that retrieved it</h4><div class="pct">${pct(p.retrieval_precision)}</div>
+            <p class="base">${esc(baselineText(baselineOf(sweep, r)))}</p>
             <p><b>${num(p.flagged_by_retrieval)} held · ${num(p.true_flags)} failed the rerun · ${num(falseRetrieval)} did not.</b> ${split.na ? `Of those ${num(falseRetrieval)}, ${num(split.pass)} passed and ${num(split.na)} had no database test.` : ""}</p>
-            <div class="dots" aria-hidden="true">${dots([["y", p.true_flags], ["fa", falseRetrieval]])}</div></div>
+            <div class="dots" aria-hidden="true">${dots([["y", split.fail], ["pass", split.pass], ["na", split.na]])}</div>
+            <p class="dkey"><span><i class="y"></i>failed the rerun</span>${split.pass ? `<span><i class="pass"></i>passed the rerun</span>` : ""}${split.na ? `<span><i class="na"></i>no database test</span>` : ""}</p></div>
           <div class="pbox good"><h4>Usage test against the rerun</h4><div class="pct">${pct(p.usage_precision)}<small> / ${pct(p.usage_recall)}</small></div>
             <p><b>Flagged ${num(p.flagged_by_usage_test)} · ${num(p.verifier_fail)} failed · ${num(p.true_flags)} both.</b> Agreement as precision / recall. The hold itself comes from the rerun.</p>
             <div class="dots" aria-hidden="true">${dots([["y", p.true_flags], ["g", p.decisions_retrieved - p.flagged_by_usage_test]])}</div></div>
@@ -148,22 +150,42 @@ function toolSplit(rows) {
     .join(" · ");
 }
 
-function selfLearningSection(results) {
+const signed = (d) => `${d >= 0 ? "+" : "−"}${Math.abs(d).toFixed(3)}`;
+const sectionTitle = (t) => String(t || "").replace(/^Section:\s*/, "").replace(/^(.{0,90}\S)\s.*$/s, "$1…");
+
+function replayRow(results, details, c) {
+  const recall = results.recalls.find((r) => r.recall_id === c.recall_id);
+  const key = recall?.lesson_key;
+  const top = c.summary?.top_results?.[0];
+  const ver = top && key ? chunkVersion(results, details, key, top.id) : null;
+  const stale = ver && !ver.current;
+  const delta = c.score_after - c.score_before;
+  const read = top
+    ? `<code>${shortHash(top.id)}</code> ${esc(top.kind)}, ${ver ? (stale ? `<b>superseded ${esc(key)} v${ver.version}</b> chunk, first retrieved ${utc(ver.firstSeen)} before ${recallNo(c.recall_id)}` : `current ${esc(key)} v${ver.version} chunk`) : "version not in the ledger"}<br><small>“${esc(sectionTitle(top.title))}”</small>`
+    : "—";
+  const pill = stale ? `<span class="pill y">Score up · stale rank 0</span>` : `<span class="pill k">${signed(delta)} (${esc(c.band_before)} → ${esc(c.band_after)})</span>`;
+  const row = `<tr class="${stale ? "y" : ""}">${td("Replayed query", `“${esc(c.query)}”`, "lead")}${td("After recall", c.recall_id ? recallNo(c.recall_id) : "—")}${td("Score", `${score3(c.score_before)} → <b>${score3(c.score_after)}</b>`, "n")}${td("Band", `${esc(c.band_before)} → ${esc(c.band_after)}`)}${td("Rank 0 returned", read)}${td("Read as", pill)}</tr>`;
+  const takeaway = stale
+    ? `Retrieval score rose (<code>${score3(c.score_before)} → ${score3(c.score_after)}</code>), yet rank 0 still returned the superseded ${esc(key)} chunk (<code>${shortHash(top.id)}</code>) — showing why Recall Notice verifies SQL on YugabyteDB instead of trusting retrieval scores alone.`
+    : "";
+  return { row, takeaway };
+}
+
+function selfLearningSection(results, details) {
   const sl = selfLearning(results);
   if (!sl.before || !sl.after) return "";
   const meter = (title, was, now, max, unit, note) => `<div class="meter"><h3>${title}</h3>
     <div class="mv"><b class="was">${was}${unit}</b>${arrowSvg}<b>${now}${unit}</b></div>
     <div class="track"><i style="width:${(was / max) * 100}%"></i><i class="now" style="width:${(now / max) * 100}%"></i></div><p>${note}</p></div>`;
-  const replays = sl.replays
-    .map((c) => `<tr class="${c.outcome === "improved" ? "g" : ""}">${td("Replayed query", `“${esc(c.query)}”`, "lead")}${td("After recall", c.recall_id ? recallNo(c.recall_id) : "—")}${td("Score", `${score3(c.score_before)} → <b>${score3(c.score_after)}</b>`, "n")}${td("Band", `${esc(c.band_before)} → ${esc(c.band_after)}`)}${td("Outcome", `<span class="pill ${c.outcome === "improved" ? "g" : "k"}">${esc(c.outcome)}</span>`)}</tr>`)
-    .join("");
+  const replays = sl.replays.map((c) => replayRow(results, details, c));
   return `<section class="sec"><h2><i>3</i>Meko’s self-learning loop</h2>
-    <p class="lead">Every recall writes a better lesson, so the team’s searches should come back stronger. Meko measures that itself: <code>selflearning_status</code> before and after, and <code>selflearning_verify</code> replays of the weak searches.</p>
+    <p class="lead">Meko scores its own searches: <code>selflearning_status</code> before and after the recalls, and <code>selflearning_verify</code> replays of two weak searches. These are retrieval signals, not proof that a recall worked; the proof is the YugabyteDB rerun.</p>
     <div class="slgrid">
-      ${meter("Search quality", sl.before.quality_pct, sl.after.quality_pct, 100, "%", `Share of searches in Meko’s high band over the 30-day window. Open fix: ${esc((sl.after.open_fixes || []).join(", ") || "none")}.`)}
-      ${meter("High-band matches", sl.before.high, sl.after.high, Math.max(sl.after.searches, 1), "", `Out of ${num(sl.before.searches)} searches before and ${num(sl.after.searches)} after. Mid ${sl.before.mid} → ${sl.after.mid}, low ${sl.before.low} → ${sl.after.low}.`)}
+      ${meter("Search quality", sl.before.quality_pct, sl.after.quality_pct, 100, "%", `30-day high-band window share (changing query mix — not a controlled recall-only causal lift). ${num(sl.before.high)}/${num(sl.before.searches)} → ${num(sl.after.high)}/${num(sl.after.searches)} searches. Open fix: ${esc((sl.after.open_fixes || []).join(", ") || "none")}.`)}
+      ${meter("High-band matches", sl.before.high, sl.after.high, Math.max(sl.after.searches, 1), "", `Out of ${num(sl.before.searches)} searches before and ${num(sl.after.searches)} after: ${num(sl.after.searches - sl.before.searches)} new searches entered the window. Mid ${sl.before.mid} → ${sl.after.mid}, low ${sl.before.low} → ${sl.after.low}.`)}
     </div>
-    <div class="tbox"><table><thead><tr><th>Replayed query</th><th>After recall</th><th class="n">Score</th><th>Band</th><th>Outcome</th></tr></thead><tbody>${replays}</tbody></table></div></section>`;
+    <div class="tbox"><table><thead><tr><th>Replayed query</th><th>After recall</th><th class="n">Score</th><th>Band</th><th>Rank 0 returned</th><th>Read as</th></tr></thead><tbody>${replays.map((x) => x.row).join("")}</tbody></table></div>
+    ${replays.filter((x) => x.takeaway).map((x) => `<p class="takeaway">${x.takeaway}</p>`).join("")}</section>`;
 }
 
 function partsSection(results) {
@@ -185,12 +207,12 @@ function partsSection(results) {
   return `<section class="sec"><h2><i>4</i>The Meko context parts we use, plus Postgres</h2>
     <p class="lead">Recall Notice keeps its working state in one Meko datapack and its ledger in the datapack’s AMP Postgres. Counts below are calls the engine made, read from the ledger.</p>
     <div class="inv">
-      <div><h3>Conversations <span>1</span></h3><p>Agent runs and recalls are saved as conversations. <b>${c("conversation_create")}</b> created and <b>${c("conversation_add_message")}</b> messages appended, from the ledger.</p></div>
-      <div><h3>Memory <span>2</span></h3><p>One memory per lesson, updated in place: the id stays stable and the hash tells versions apart. ${c("memory_update")} updates, ${c("memory_get_by_id")} reads by id.</p><ul>${chains}</ul></div>
-      <div><h3>Self-learning loop <span>3</span></h3><p>Meko’s self-learning tools: ${c("selflearning_status")} <code>selflearning_status</code> checks, ${c("selflearning_query_log")} <code>selflearning_query_log</code> reads, ${c("selflearning_verify")} <code>selflearning_verify</code> replays. Quality ${sl.before?.quality_pct ?? "—"}% → ${sl.after?.quality_pct ?? "—"}%. The separate human review and promotion flow was not used.</p></div>
-      <div><h3>Knowledge base <span>4</span></h3><p>${plural(kb.length, "lesson")} with a verified document, each ${[...new Set(kb.map((l) => l.kb_chunks))].join(" or ")} chunk. Uploads must open with a <code>#</code> heading and count only once <code>chunks_processed</code> is above zero. ${c("knowledgebase_upload_document")} uploads; ${c("knowledgebase_delete_document")} delete calls, ${num(deletes)} recorded as successful recall steps.</p></div>
-      <div><h3>Artifacts <span>5</span></h3><p>${c("artifact_put")} artifact uploads; ${plural(art.length, "lesson")} carry an artifact hash for their measurement evidence: ${art.map((l) => `${esc(l.lesson_key)} <code>${shortHash(l.artifact_sha256)}</code>`).join(", ")}.</p></div>
-      <div><h3>Decision traces <span>6</span></h3><p>${plural(traced.length, "lesson")} keep a decision-trace conversation; each recall appends its reasoning there (${results.recalls.map((r) => `<code>${shortHash(r.trace_message_id)}</code>`).join(", ")}). Every agent decision keeps its lineage: ${num(lc.lineage)} rows.</p></div>
+      <div><h3><span class="eb">01 · Conversations</span></h3><p>Agent runs and recalls are saved as conversations. <b>${c("conversation_create")}</b> created and <b>${c("conversation_add_message")}</b> messages appended, from the ledger.</p></div>
+      <div><h3><span class="eb">02 · Memory</span></h3><p>One memory per lesson, updated in place: the id stays stable and the hash tells versions apart. ${c("memory_update")} updates, ${c("memory_get_by_id")} reads by id.</p><ul>${chains}</ul></div>
+      <div><h3><span class="eb">03 · Self-learning loop</span></h3><p>Meko’s self-learning tools: ${c("selflearning_status")} <code>selflearning_status</code> checks, ${c("selflearning_query_log")} <code>selflearning_query_log</code> reads, ${c("selflearning_verify")} <code>selflearning_verify</code> replays. 30-day high-band share ${sl.before?.quality_pct ?? "—"}% → ${sl.after?.quality_pct ?? "—"}% (a window share, not a causal lift). The separate human review and promotion flow was not used.</p></div>
+      <div><h3><span class="eb">04 · Knowledge base</span></h3><p>${plural(kb.length, "lesson")} with a verified document, each ${[...new Set(kb.map((l) => l.kb_chunks))].join(" or ")} chunk. Uploads must open with a <code>#</code> heading and count only once <code>chunks_processed</code> is above zero. ${c("knowledgebase_upload_document")} uploads; ${c("knowledgebase_delete_document")} delete calls, ${num(deletes)} recorded as successful recall steps.</p></div>
+      <div><h3><span class="eb">05 · Artifacts</span></h3><p>${c("artifact_put")} artifact uploads; ${plural(art.length, "lesson")} carry an artifact hash for their measurement evidence: ${art.map((l) => `${esc(l.lesson_key)} <code>${shortHash(l.artifact_sha256)}</code>`).join(", ")}.</p></div>
+      <div><h3><span class="eb">06 · Decision traces</span></h3><p>${plural(traced.length, "lesson")} keep a decision-trace conversation; each recall appends its reasoning there (${results.recalls.map((r) => `<code>${shortHash(r.trace_message_id)}</code>`).join(", ")}). Every agent decision keeps its lineage: ${num(lc.lineage)} rows.</p></div>
     </div>
     <h3 class="sub3">AMP Postgres · schema <code>recall</code></h3>
     <div class="ledger">${Object.entries(lc)
@@ -243,12 +265,12 @@ export function renderResults({ results, board, details, recalls, sweeps }) {
   const flips = rows.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold");
   const falseHolds = flips.filter((s) => s.outcome !== "fail").length;
   return `<div class="rep">
-    <div class="band"><div class="row"><span>Recall report · ${plural(recalls.length, "recall")}</span><span>as of ${utc(results.as_of, { year: true })}</span></div></div>
+    <div class="band"><div class="row"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(recalls.length)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div></div>
     <header><h1>The receipts behind every tag.</h1>
-      <p class="sub">${plural(recalls.length, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response.</p></header>
+      <p class="sub">${plural(recalls.length, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} recall holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response, or is computed from them.</p></header>
     ${precisionSection(results, recalls, sweeps)}
     ${propagationSection(results, board, details)}
-    ${selfLearningSection(results)}
+    ${selfLearningSection(results, details)}
     ${partsSection(results)}
     ${lessonsSection(results)}
     ${limitsSection(results.mode, sweepGaps(results, recalls, sweeps))}

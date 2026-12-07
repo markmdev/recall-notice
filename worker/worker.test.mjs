@@ -86,6 +86,15 @@ test("the Worker honours the shared API contract", async () => {
     const label = `${c.method} ${c.path} ${"raw" in c ? c.raw : JSON.stringify(c.body ?? "")}`;
     assert.equal(res.status, c.status, label);
     if (c.page) assert.match(await res.text(), /src="\/js\/app\.js"/, label);
-    else if (c.mode) assert.equal((await res.json()).mode, c.mode, label);
+    else if (c.mode) {
+      const body = await res.json();
+      assert.equal(body.mode, c.mode, label);
+      for (const [path, want] of Object.entries(c.json || {})) assert.deepEqual(path.split(".").reduce((o, k) => o[k], body), want, `${label} ${path}`);
+    }
   }
+});
+
+test("the Worker's sweep note matches FastAPI's word for word", async () => {
+  const r = await (await get("/api/recalls/2")).json();
+  for (const x of ["summary kept (20)", "19 approve → approve, 1 hold → hold", "21 ended approved", "reject → approve", "d3_pre_codex, d3_presilent_codex"]) assert.ok(r.reconciliation.note.includes(x), x);
 });

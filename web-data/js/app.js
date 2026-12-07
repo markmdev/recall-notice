@@ -8,6 +8,10 @@ import { renderResults } from "./results.js";
 const B = document.body;
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const COMPACT = matchMedia("(max-width: 820px)");
+const REDUCED = matchMedia("(prefers-reduced-motion: reduce)");
+const BACKGROUND = ["header.bar", "#deck", "#ctl", "#board", "#results"];
+const cssMs = (name) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || 0;
 const S = { mode: "recorded", board: null, results: null, recalls: [], active: null, ctx: new Map(), details: new Map(), arrived: null, timers: [], openId: null, lastFocus: null, resultsDone: false, epoch: 0 };
 const recorded = () => S.mode === "recorded";
 const bump = () => ++S.epoch;
@@ -62,11 +66,12 @@ function renderControls() {
       <span class="dlabel">${live ? "Live · runs on click" : "Recorded replay"}</span>
       <button class="btn" data-act="reset" title="Back to before the recall">${ICON.reset}Reset</button>
       <button class="btn" data-act="replay" title="${live ? "Replays the stored recall, then waits for you to run an agent" : "Replay the stored recall, flip the tags, then bring in the stored post-recall runs"}">${ICON.play}Replay sequence</button>
-      <button class="btn sim" data-act="simulate" aria-pressed="false">${ICON.agent}<span>Simulate post-recall agent</span></button>
+      <button class="btn sim" data-act="simulate" aria-pressed="false">${ICON.agent}<span>Simulate post-recall agents</span></button>
     </div></div>`;
 }
 
 function syncControls() {
+  B.dataset.arrived = S.arrived ? "1" : "0";
   $$("[data-recall]").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.recall) === S.active)));
   const sim = $('[data-act="simulate"]');
   if (sim) {
@@ -76,7 +81,8 @@ function syncControls() {
     const who = ctx ? ctx.part.targets.map((t) => `${toolName(t.tool)} on ${t.ticket}`).join(" and ") : "";
     sim.title = recorded() ? `Brings in the stored runs of ${who} decided after a recall` : `Starts a real ${who} run against Meko and sweeps it`;
     const noun = tools.length === 1 ? tools[0] : "agents";
-    sim.lastChild.textContent = recorded() ? `Simulate post-recall ${noun}` : `Run live ${noun}`;
+    sim.lastChild.textContent = S.arrived ? "Hide post-recall runs" : recorded() ? `Simulate post-recall ${noun}` : `Run live ${noun}`;
+    if (S.arrived) sim.title = "Takes the post-recall runs back off the rail";
   }
 }
 
@@ -88,7 +94,7 @@ function updateTally() {
 function paintBoard() {
   const ctx = activeCtx();
   S.arrived = null;
-  $("#board").innerHTML = renderBoard(ctx, M.tallyOf(ctx.part, null));
+  $("#board").innerHTML = renderBoard(ctx, M.tallyOf(ctx.part, null), { compact: COMPACT.matches });
   syncControls();
 }
 
@@ -156,6 +162,20 @@ function reset() {
   setQuery({ state: "pre" });
 }
 
+function countHolds() {
+  const ctx = activeCtx();
+  const tally = $("#board .tally");
+  const el = $('#board [data-count="hold"]');
+  const n = ctx.part.held.length;
+  if (!tally || !el || !n) return;
+  const total = Number(el.textContent);
+  const at = (i) => (REDUCED.matches ? 0 : cssMs("--flip-delay") + i * cssMs("--flip-step") + cssMs("--flip-dur") / 2);
+  tally.dataset.counting = "1";
+  el.textContent = String(total - n);
+  for (let i = 0; i < n; i++) later(() => (el.textContent = String(total - n + i + 1)), at(i));
+  later(() => delete tally.dataset.counting, at(n - 1) + (REDUCED.matches ? 0 : cssMs("--flip-dur") / 2));
+}
+
 async function issue({ thenArrive = false } = {}) {
   clearTimers();
   const epoch = S.epoch;
@@ -174,6 +194,7 @@ async function issue({ thenArrive = false } = {}) {
   B.dataset.seq = "1";
   void B.offsetWidth;
   B.dataset.phase = "recalled";
+  countHolds();
   setQuery({ state: null });
   later(() => (B.dataset.seq = "0"), 3300);
   if (thenArrive && recorded()) later(showArrivals, 3200);
@@ -211,19 +232,40 @@ async function openCard(id) {
   const d = await detail(id);
   if (S.openId !== id) return;
   const drawer = $("#drawer");
-  drawer.innerHTML = drawerHTML(d, ctx);
+  drawer.innerHTML = drawerHTML(d, ctx, { phase: B.dataset.phase });
   drawer.scrollTop = 0;
   B.dataset.open = "1";
+  setInert(true);
   setQuery({ open: id });
   drawer.focus({ preventScroll: true });
+}
+
+function setInert(on) {
+  BACKGROUND.forEach((s) => $(s)?.toggleAttribute("inert", on));
 }
 
 function closeCard() {
   if (B.dataset.open !== "1") return;
   B.dataset.open = "0";
+  setInert(false);
   S.openId = null;
   setQuery({ open: null });
   S.lastFocus?.focus?.({ preventScroll: true });
+}
+
+function trapTab(e) {
+  const drawer = $("#drawer");
+  const stops = $$('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])', drawer);
+  if (!stops.length) return;
+  const here = document.activeElement;
+  const inside = drawer.contains(here) && here !== drawer;
+  if (e.shiftKey && (!inside || here === stops[0])) {
+    e.preventDefault();
+    stops.at(-1).focus();
+  } else if (!e.shiftKey && (!inside || here === stops.at(-1))) {
+    e.preventDefault();
+    stops[0].focus();
+  }
 }
 
 async function copyText(text, btn) {
@@ -246,7 +288,7 @@ async function copyText(text, btn) {
   }
   btn.dataset.done = "1";
   btn.innerHTML = `${ICON.check}Copied`;
-  toast(btn.dataset.copy === "fix" ? "Tested candidate SQL copied." : "SQL copied.");
+  toast(btn.dataset.copy === "fix" ? (M.guardedClaim(activeCtx().fix?.detail.candidate_sql) ? "Guarded transaction copied." : "Tested candidate SQL copied.") : btn.dataset.copy === "raw" ? "Agent’s raw SQL copied." : "SQL copied.");
 }
 
 async function showResults() {
@@ -271,6 +313,7 @@ async function route() {
   B.dataset.view = results ? "results" : "board";
   $("#board").hidden = results;
   $("#ctl").hidden = results;
+  $("#deck").hidden = results;
   $("#results").hidden = !results;
   $$(".views a").forEach((a) => (a.getAttribute("href") === (results ? "/results" : "/") ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
   document.title = results ? "Results · Recall Notice" : "Recall Notice";
@@ -297,7 +340,8 @@ document.addEventListener("click", (e) => {
   if (e.target.closest("[data-close]") || e.target.id === "scrim") return void closeCard();
   const cp = e.target.closest("[data-copy]");
   if (cp) {
-    const sql = cp.dataset.copy === "fix" ? activeCtx().fix?.detail.candidate_sql : S.details.get(S.openId)?.candidate_sql;
+    const fixSql = activeCtx().fix?.detail.candidate_sql;
+    const sql = cp.dataset.copy === "fix" ? M.guardedClaim(fixSql) || fixSql : cp.dataset.copy === "raw" ? fixSql : S.details.get(S.openId)?.candidate_sql;
     if (sql) copyText(sql.trim() + "\n", cp);
     return;
   }
@@ -322,7 +366,9 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeCard();
+  else if (e.key === "Tab" && B.dataset.open === "1") trapTab(e);
 });
+COMPACT.addEventListener("change", (e) => $("#board .lrec")?.toggleAttribute("open", !e.matches));
 addEventListener("popstate", route);
 
 async function boot() {

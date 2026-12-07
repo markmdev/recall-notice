@@ -52,7 +52,7 @@ def run_usage_test(test: UsageTest, sql: str | None) -> UsageResult:
     elif blocked:
         reason = "submitted SQL guards against the recalled premise"
     else:
-        reason = "submitted SQL does not use the lesson's advice"
+        reason = "submitted SQL does not depend on the recalled premise"
     return UsageResult(relied, test.name, matched, blocked, reason)
 
 

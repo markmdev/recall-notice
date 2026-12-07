@@ -190,3 +190,35 @@ def test_fastapi_honours_the_shared_api_contract(case):
         assert 'src="/js/app.js"' in r.text
     elif case.get("mode"):
         assert r.json()["mode"] == case["mode"]
+    for path, want in case.get("json", {}).items():
+        assert _at(r.json(), path) == want, path
+
+
+def _at(obj, path):
+    for k in path.split("."):
+        obj = obj[k]
+    return obj
+
+
+def test_the_v3_sweep_note_explains_why_kept_and_ended_approved_differ():
+    r = TestClient(create_app(snapshot_path=SNAP)).get("/api/recalls/2").json()["reconciliation"]
+    for s in ["20", "21", "reject → approve", "d3_pre_codex", "d3_presilent_codex", "19 approve → approve", "1 hold → hold"]:
+        assert s in r["note"], s
+
+
+def test_every_cli_line_in_the_readme_parses():
+    lines = [l.split("  #")[0].strip() for l in (ROOT / "README.md").read_text().splitlines() if l.startswith("uv run recall-notice ")]
+    assert len(lines) >= 12
+    for line in lines:
+        cli.parser().parse_args(line.split()[3:])
+    joined = "\n".join(lines)
+    for cmd in ["selflearning status --phase baseline", "selflearning log", "selflearning verify --log-id", "selflearning status --phase after", "check-sql HOOK-58 examples/mail-77-outbox.sql"]:
+        assert cmd in joined, cmd
+
+
+def test_readme_pins_the_lab_engine_and_names_the_shell_prerequisites():
+    readme = (ROOT / "README.md").read_text()
+    assert "yugabytedb/yugabyte:latest" not in readme
+    assert "yugabytedb/yugabyte:2026.1.3.2-b1" in readme
+    for s in ["psql", "PGPASSWORD", ".pgpass", "Built 2–7 December 2026 for ContextCon"]:
+        assert s in readme, s

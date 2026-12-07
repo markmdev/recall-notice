@@ -1,5 +1,5 @@
-import { esc, num, pct, plural, score3, shortHash, toolName, utc, utcClock } from "./fmt.js";
-import { bestLineage, firstHold, hashChain, lessonRead, outcomeSplit, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
+import { esc, num, parseTime, pct, plural, prLink, score3, shortHash, toolName, utc, utcClock } from "./fmt.js";
+import { baselineOf, baselineText, bestLineage, firstHold, hashChain, lessonRead, outcomeSplit, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
 import { collisionSVG, scanSVG } from "./viz.js";
 
 export const ICON = {
@@ -7,6 +7,7 @@ export const ICON = {
   arrow: `<svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 8l6-6M3.5 2H8v4.5"/></svg>`,
   warn: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 1.5l6.5 12h-13zM8 6.5v3.2M8 11.6v.4"/></svg>`,
   reset: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 8a5 5 0 1 0 1.6-3.7M3 2.5V5h2.5"/></svg>`,
+  dash: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M5.5 8h5"/></svg>`,
   play: `<svg width="11" height="12" viewBox="0 0 11 12" fill="currentColor" aria-hidden="true"><path d="M0 0l11 6-11 6z"/></svg>`,
   agent: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="4" width="11" height="9" rx="1.5"/><path d="M8 1.5V4M5.5 8.5h.01M10.5 8.5h.01"/></svg>`,
 };
@@ -26,10 +27,39 @@ export function recallTab(recall, ctx) {
 
 const reasonText = (r) => r.reason.replace(/^v\d+ amendment:\s*/i, "");
 
-const falseHolds = (part) => part.rows.filter((r) => r.old_verdict === "approve" && r.new_verdict === "hold" && r.outcome !== "fail").length;
+const unverifiedHolds = (part) => part.rows.filter((r) => r.old_verdict === "approve" && r.new_verdict === "hold" && r.outcome !== "fail").length;
+
+const at = (iso) => parseTime(iso)?.getTime() ?? 0;
+
+export const decidedAfter = (recall, card) => at(card.decided_at) > at(recall.recalled_at);
+
+const earlierRecalls = (ctx) => ctx.chain.filter((r) => r.recall_id < ctx.recall.recall_id);
+
+export const baseline = (ctx) => baselineOf(ctx.part.rows, ctx.recall);
+
+export function historyLine(ctx) {
+  const prev = earlierRecalls(ctx);
+  if (!prev.length) return "";
+  const { recall, part } = ctx;
+  const before = prev
+    .map((r) => `${recallNo(r.recall_id)} (v${r.version}, ${utcClock(r.recalled_at)} UTC) ${r.sweep.verified_on_database ? `held ${num(r.sweep.held)} decisions after YugabyteDB reruns` : `first held ${num(r.sweep.held)} decisions on the usage test alone`}`)
+    .join("; ");
+  const head = `${recallNo(recall.recall_id)} (v${recall.version}, ${utcClock(recall.recalled_at)} UTC)`;
+  return `<p class="hist"><span class="ph-pre">${before}. Next: ${head} amends it — ${esc(reasonText(recall))} — and reruns all ${num(part.rows.length)} on YugabyteDB.</span><span class="ph-post">${before}; ${head} amended it — ${esc(reasonText(recall))} — and reran all ${num(part.rows.length)} on YugabyteDB.</span></p>`;
+}
+
+const prChip = (card) => {
+  const pr = prLink(card.pr_url);
+  return pr ? `<span class="prchip">${esc(pr.label)} ${ICON.arrow}</span>` : "";
+};
 
 export function arrivedAfter(ctx, card) {
   return recallsAround(ctx.chain, card.decided_at).before;
+}
+
+function unverifiedCell(ctx) {
+  const n = unverifiedHolds(ctx.part);
+  return `<div class="u"><b data-count="unverified">${n}</b><span>unverified holds</span><small>${n ? "recall holds without a failing YugabyteDB rerun" : "every recall hold failed a YugabyteDB rerun"}</small></div>`;
 }
 
 export function tallyBlock(ctx, t) {
@@ -46,23 +76,31 @@ export function tallyBlock(ctx, t) {
       ${t.pending ? `<div class="p"><b data-count="pending">${t.pending}</b><span>to arrive</span></div>` : ""}
       <div class="g"><b data-count="kept">${t.kept}</b><span>ended approved</span></div>
       ${t.submit ? `<div class="at"><b data-count="submit">${t.submit}</b><span>held at submit</span></div>` : ""}
-      <div><b data-count="false">${falseHolds(ctx.part)}</b><span>false holds</span></div>
+      ${unverifiedCell(ctx)}
     </div>
     <p class="sum" data-sum>${terms.join(" + ")} = <b>${num(t.total)}</b> decisions in the ${recallNo(recall.recall_id)} sweep.</p>`;
 }
 
-function notice(ctx, tally) {
+function notice(ctx, tally, compact) {
   const { recall, chain, lesson, precision, part } = ctx;
   const hashes = hashChain(chain);
   const first = chain[0];
   const copy = COPY[recall.lesson_key];
   const headline = copy ? copy.headline(ctx) : esc(reasonText(recall));
+  const inForce = Math.max(0, hashes.indexOf(recall.memory_hash_before));
   const chainHtml = hashes
     .map((h, i) => {
-      const cls = i === 0 ? "seen" : i === hashes.length - 1 ? "now later" : "seen later";
-      return `${i ? `<span class="arr later">→</span>` : ""}<code class="${cls}">${shortHash(h)}</code>`;
+      const cls = i < inForce ? "old" : i === inForce ? "seen" : i === hashes.length - 1 ? "now later" : "seen later";
+      return `${i ? `<span class="arr${i > inForce ? " later" : ""}">→</span>` : ""}<code class="${cls}">${shortHash(h)}</code>`;
     })
     .join("");
+  const prev = earlierRecalls(ctx).at(-1);
+  const b = baseline(ctx);
+  const late = b.swept - b.pre;
+  const readBy = `<b>${num(b.pre)}</b> agent decisions had read it by ${utcClock(recall.recalled_at)} UTC${late ? `; ${num(late)} more, decided after the recall, join its sweep` : ""}.`;
+  const preSub = prev
+    ? `<s>${esc(lesson.premise)}</s> v${prev.version} (${recallNo(prev.recall_id)}, ${utcClock(prev.recalled_at)} UTC) is in force. ${readBy}`
+    : `${esc(lesson.premise)} ${readBy}`;
   return `
   <section class="notice" aria-live="polite">
     <div class="band">
@@ -74,22 +112,24 @@ function notice(ctx, tally) {
         <div class="swap">
           <div class="pre">
             <h1>${esc(recall.lesson_key)}: <span class="lt">${esc(lesson.title)}.</span></h1>
-            <p class="sub">${esc(lesson.premise)} <b>${num(precision?.decisions_retrieved ?? part.rows.length)}</b> agent decisions read it from Meko.</p>
+            <p class="sub">${preSub}</p>
           </div>
           <div class="post">
             <h1>${esc(recall.lesson_key)} recalled: <em>${headline}</em></h1>
             <p class="sub">${esc(first.reason)}. <s>${esc(lesson.premise)}</s> These were already approved.</p>
           </div>
         </div>
+        ${compact ? "" : historyLine(ctx)}
         <div class="swap">
           <div class="pre"><button class="issue" data-act="issue">${ICON.warn}Issue recall: ${esc(recall.lesson_key)} v${recall.version}</button></div>
           <div class="post">
             <div class="tallybox">${tallyBlock(ctx, tally)}</div>
-            <p class="note">A hold needs a failing YugabyteDB rerun. The usage test flagged ${num(recall.sweep.relied)} as built on the premise. Holding everything that retrieved it: ${pct(precision?.retrieval_precision)} precision. <a href="/results" data-nav="/results">See the receipts</a></p>
+            <p class="note">A hold needs a failing YugabyteDB rerun. The usage test flagged ${num(recall.sweep.relied)} as built on the premise. Holding everything that retrieved it: ${baselineText(b)} precision. <a href="/results" data-nav="/results">See the receipts</a></p>
           </div>
         </div>
+        ${compact ? historyLine(ctx) : ""}
       </div>
-      <dl class="fields">
+      <details class="lrec"${compact ? "" : " open"}><summary>Lesson record · memory, knowledge, trace</summary><dl class="fields">
         <dt>Lesson</dt><dd><b>${esc(recall.lesson_key)}</b><span class="status pre">In force</span><span class="status post">Recalled</span> ${esc(lesson.title)}</dd>
         <dt>Memory</dt><dd><code>${shortHash(lesson.meko_memory_id)}</code> <small>one id, hash</small> <span class="chain">${chainHtml}</span></dd>
         <dt class="pre-only">Written by</dt><dd class="pre-only"><code>${esc(lesson.author_agent)}</code> <small>approved by ${esc(lesson.approved_by || "—")}</small></dd>
@@ -97,7 +137,7 @@ function notice(ctx, tally) {
         <dt class="post-only">Knowledge</dt><dd class="post-only">doc <code>${shortHash(recall.kb_document_id)}</code> <small>${plural(recall.kb_chunks ?? 0, "chunk")}${recall.superseded_kb_document_id ? ` · replaced <code>${shortHash(recall.superseded_kb_document_id)}</code>` : ""}</small></dd>
         <dt class="post-only">Trace</dt><dd class="post-only">message <code>${shortHash(recall.trace_message_id)}</code> <small>appended to conversation <code>${shortHash(lesson.trace_conversation_id)}</code></small></dd>
         <dt>Evidence</dt><dd>artifact <code>${shortHash(lesson.artifact_sha256)}</code> <small>sha-256 of the measurement behind the lesson</small></dd>
-      </dl>
+      </dl></details>
     </div>
   </section>`;
 }
@@ -126,7 +166,7 @@ export function fixLine(ctx) {
   const f = ctx.fix;
   if (!f) return "";
   const c = relayCollision(f.verification);
-  if (c) return `Lease ${esc(c.lease)} · <b>0 duplicates</b>`;
+  if (c) return `Lease ${esc(c.lease)} (busy-skip tx) · <b>0 duplicates</b>`;
   const s = scanDepth(f.verification);
   if (s) return `Bounded seek · <b>${num(s.candidate.rows)} rows, ${plural(s.candidate.requests, "request")}</b>`;
   return "";
@@ -156,7 +196,7 @@ function holdFace(row, detail, ctx, { late = false } = {}) {
     <span class="open"><span>Trace</span>${ICON.arrow}</span>
     <span class="state">Hold</span>
     <span class="tk">${esc(card.ticket)}</span>
-    <span class="who"><b>${toolName(card.tool)}</b> · ${utc(card.decided_at)}</span>
+    <span class="who"><b>${toolName(card.tool)}</b> · ${utc(card.decided_at)}</span>${prChip(card)}
     ${readLine(card, detail, ctx.recall.lesson_key, ctx.lesson.memory_hash, late)}
     ${viz.html}
     <span class="big">${viz.big}</span>
@@ -166,14 +206,19 @@ function holdFace(row, detail, ctx, { late = false } = {}) {
 
 function okFace(row, detail, ctx) {
   const card = row.card;
+  const first = firstHold(detail);
+  const earlier = first && first.recall_id < ctx.recall.recall_id ? ctx.chain.find((r) => r.recall_id === first.recall_id) : null;
+  const foot = earlier
+    ? `Held ${utcClock(first.rerun_at)} UTC by ${recallNo(earlier.recall_id)} on the usage test alone.<br>${recallNo(ctx.recall.recall_id)} adds the database rerun.`
+    : `Lesson approved by ${esc(ctx.lesson.approved_by || "its maintainer")}.<br>${esc(ctx.recall.lesson_key)} still in force.`;
   return `<span class="face ok"><span class="eye"></span><span class="open"><span>Trace</span>${ICON.arrow}</span>
     <span class="state">Approved</span>
     <span class="tk">${esc(card.ticket)}</span>
-    <span class="who"><b>${toolName(card.tool)}</b> · ${utc(card.decided_at)}</span>
+    <span class="who"><b>${toolName(card.tool)}</b> · ${utc(card.decided_at)}</span>${prChip(card)}
     ${readLine(card, detail, ctx.recall.lesson_key, null, false)}
     <span class="rule"></span>
     <span class="okbody">Built on ${esc(ctx.recall.lesson_key)} and passed the approval check. Approved on the release board.</span>
-    <span class="okfoot">Lesson approved by ${esc(ctx.lesson.approved_by || "its maintainer")}.<br>${esc(ctx.recall.lesson_key)} still in force.</span>
+    <span class="okfoot">${foot}</span>
   </span>`;
 }
 
@@ -183,7 +228,7 @@ function arrivalOkFace(row, detail, ctx) {
   return `<span class="face ok">${arrivalFlag(ctx, card, " g")}<span class="eye"></span><span class="open"><span>Trace</span>${ICON.arrow}</span>
     <span class="state">Approved</span>
     <span class="tk">${esc(card.ticket)}</span>
-    <span class="who"><b>${toolName(card.tool)}</b> · ${utc(card.decided_at)}</span>
+    <span class="who"><b>${toolName(card.tool)}</b> · ${utc(card.decided_at)}</span>${prChip(card)}
     ${readLine(card, detail, ctx.recall.lesson_key, null, true)}
     ${viz.html}
     <span class="big">${viz.big}</span>
@@ -210,12 +255,19 @@ function ghost(ctx, target) {
   return `<div class="slot" data-arrival="${esc(target.decision_id)}"><div class="ghost"><span class="dot"></span><span class="cond">To arrive</span><p>${toolName(target.card.tool)} on ${esc(target.card.ticket)}${r ? `, decided after ${recallNo(r.recall_id)} (v${r.version}, ${utcClock(r.recalled_at)}&nbsp;UTC)` : ""}. In this sweep; Simulate brings it&nbsp;in.</p></div></div>`;
 }
 
-function miniTag(row, key) {
-  const r = lessonRead(row.card, key);
-  const grey = row.new_verdict !== "approve";
-  const cls = ["mtag", row.card.after_recall ? "after" : "", grey ? "grey" : ""].join(" ");
-  const label = `${row.card.ticket}, ${toolName(row.card.tool)}, ${grey ? "held at submission" : "ended approved"}: open trace`;
-  return `<button class="${cls}" data-card="${esc(row.decision_id)}" aria-label="${esc(label)}" title="${esc(label)}">${grey ? ICON.warn : ICON.check}<b>${row.card.tool === "codex" ? "Codex" : "Claude"}</b><small>${r?.best_rank != null ? `rank ${r.best_rank}` : "—"}</small></button>`;
+const MINI = {
+  pass: { icon: ICON.check, says: "ended approved, passed the YugabyteDB rerun" },
+  na: { icon: ICON.dash, says: "ended approved, no database test applied" },
+  grey: { icon: ICON.warn, says: "held at submission" },
+};
+
+function miniTag(row, ctx) {
+  const r = lessonRead(row.card, ctx.recall.lesson_key);
+  const kind = row.new_verdict !== "approve" ? "grey" : row.outcome === "pass" ? "pass" : "na";
+  const later = decidedAfter(ctx.recall, row.card);
+  const cls = ["mtag", kind, row.card.after_recall ? "after" : "", later ? "later" : ""].filter(Boolean).join(" ");
+  const label = `${row.card.ticket}, ${toolName(row.card.tool)}, ${MINI[kind].says}${later ? `, decided after ${recallNo(ctx.recall.recall_id)}` : ""}: open trace`;
+  return `<button class="${cls}" data-card="${esc(row.decision_id)}" aria-label="${esc(label)}" title="${esc(label)}">${MINI[kind].icon}<b>${row.card.tool === "codex" ? "Codex" : "Claude"}</b><small>${r?.best_rank != null ? `rank ${r.best_rank}` : "—"}</small></button>`;
 }
 
 function submitLegend(ctx, row) {
@@ -234,27 +286,33 @@ function sparedRow(ctx) {
   const split = outcomeSplit(part.spared);
   const why = [split.pass ? `${num(split.pass)} passed the YugabyteDB rerun` : "", split.na ? `${num(split.na)} had no applicable database test` : "", split.fail ? `${num(split.fail)} failed` : ""].filter(Boolean).join("; ");
   const atSubmit = part.heldAtApproval.length ? ` ${plural(part.heldAtApproval.length, "more was", "more were")} already held at submission.` : "";
+  const late = rows.filter((r) => decidedAfter(recall, r.card));
+  const lateNote = late.length ? ` Dashed tags: ${plural(late.length, "run")} decided after ${recallNo(recall.recall_id)} (${utcClock(late.map((r) => r.card.decided_at).sort()[0])}–${utcClock(late.map((r) => r.card.decided_at).sort().at(-1))} UTC) that the recorded sweep also covers.` : "";
   return `<section class="spared">
-    <div class="rowhead"><h2>Read ${esc(recall.lesson_key)}, didn’t build on it</h2><p class="cleared"><span class="before-t">${plural(rows.length, "more decision")} retrieved the lesson. Open any tag for its trace.</span><span class="after-t"><b>${num(part.spared.length)} ended approved.</b> ${why}.${atSubmit}</span></p></div>
+    <div class="rowhead"><h2><span class="ph-pre">Also in the ${recallNo(recall.recall_id)} sweep</span><span class="ph-post">Not newly held</span></h2><p class="cleared"><span class="before-t">${plural(rows.length, "more decision")} retrieved the lesson. Open any tag for its trace.${lateNote}</span><span class="after-t"><b>${num(part.spared.length)} ended approved.</b> ${why}.${atSubmit}</span></p></div>
     <div class="rail"><div class="minis">${[...groups]
-      .map(([t, rs]) => `<div class="mgroup"><span>${esc(t)} · ${rs.length}</span><div class="mrow">${rs.map((r) => miniTag(r, recall.lesson_key)).join("")}</div></div>`)
+      .map(([t, rs]) => `<div class="mgroup"><span>${esc(t)} · ${rs.length}</span><div class="mrow">${rs.map((r) => miniTag(r, ctx)).join("")}</div></div>`)
       .join("")}</div></div>
-    <p class="minicap"><span><i></i>approved before the recall, ended approved</span>${hasAfter ? `<span><i class="after"></i>decided after a recall, ended approved</span>` : ""}${part.heldAtApproval.map((r) => `<span>${ICON.warn} ${esc(submitLegend(ctx, r))}</span>`).join("")}</p>
+    <p class="minicap">${split.pass ? `<span><i class="pass"></i>passed the YugabyteDB rerun</span>` : ""}${split.na ? `<span><i class="na"></i>no database test applied</span>` : ""}${hasAfter ? `<span><i class="after"></i>decided after a recall</span>` : ""}${part.heldAtApproval.map((r) => `<span>${ICON.warn} ${esc(submitLegend(ctx, r))}</span>`).join("")}</p>
   </section>`;
+}
+
+function firstHeldText(ctx) {
+  const { part, recall, details } = ctx;
+  const earlier = part.held.map((r) => firstHold(details.get(r.decision_id))).filter((f) => f && f.recall_id !== recall.recall_id);
+  const first = earlier.length ? ctx.chain.find((c) => c.recall_id === earlier[0].recall_id) : null;
+  return first ? `First held ${utcClock(earlier[0].rerun_at)} UTC by recall ${recallNo(first.recall_id)} (v${first.version}, usage test only).` : "";
 }
 
 function heldNote(ctx) {
   const { part, recall, details } = ctx;
-  const firsts = part.held.map((r) => firstHold(details.get(r.decision_id))).filter(Boolean);
-  const earlier = firsts.filter((f) => f.recall_id !== recall.recall_id);
   const runs = part.held.map((r) => verificationFor(details.get(r.decision_id), recall.recall_id)?.ran_at).filter(Boolean).sort();
   const span = runs.length ? (utcClock(runs[0]) === utcClock(runs.at(-1)) ? `at ${utcClock(runs[0])} UTC` : `at ${utcClock(runs[0])}–${utcClock(runs.at(-1))} UTC`) : "";
-  const first = earlier.length ? ctx.chain.find((c) => c.recall_id === earlier[0].recall_id) : null;
-  const pre = first ? `First held ${utcClock(earlier[0].rerun_at)} UTC by recall ${recallNo(first.recall_id)} (v${first.version}, usage test only). ` : "";
-  return `${pre}Recall ${recallNo(recall.recall_id)} (v${recall.version}) reran each on YugabyteDB ${span}`.trim();
+  const pre = firstHeldText(ctx);
+  return `${pre ? `${pre} ` : ""}Recall ${recallNo(recall.recall_id)} (v${recall.version}) reran each on YugabyteDB ${span}`.trim();
 }
 
-export function renderBoard(ctx, tally = tallyOf(ctx.part, null)) {
+export function renderBoard(ctx, tally = tallyOf(ctx.part, null), { compact = false } = {}) {
   const { part, recall, details } = ctx;
   const slots = part.held.length + part.arrivals.length;
   const cols = slots <= 6 ? slots : Math.ceil(slots / 2);
@@ -262,12 +320,14 @@ export function renderBoard(ctx, tally = tallyOf(ctx.part, null)) {
   const rails = [];
   for (let k = 0; k < items.length; k += cols) rails.push(`<div class="rail"><div class="tags" style="--cols:${cols}">${items.slice(k, k + cols).join("")}</div></div>`);
   const who = [...new Set(part.held.map((r) => toolName(r.card.tool)))].join(" and ");
-  return `${notice(ctx, tally)}
-  <div class="rowhead"><h2>On hold · ${esc(part.held[0]?.card.ticket || recall.lesson_key)}</h2><p>${plural(part.held.length, "approved decision")} from ${who} built on ${esc(recall.lesson_key)}. ${heldNote(ctx)}${part.arrivals.length ? `; the last ${part.arrivals.length === 1 ? "slot waits" : `${part.arrivals.length} slots wait`} for runs decided after a recall` : ""}.</p></div>
+  const n = part.arrivals.length;
+  const waits = n ? `<span class="arr-wait">; the last ${n === 1 ? "slot waits" : `${n} slots wait`} for runs decided after a recall.</span><span class="arr-in">. ${n === 1 ? "The post-recall run is" : n === 2 ? "Both post-recall runs are" : `All ${n} post-recall runs are`} shown on the rail below.</span>` : ".";
+  const first = firstHeldText(ctx);
+  return `${notice(ctx, tally, compact)}
+  <div class="rowhead"><h2><span class="ph-pre">Before recall ${recallNo(recall.recall_id)} · ${esc(recall.lesson_key)}</span><span class="ph-post">On hold · ${esc(part.held[0]?.card.ticket || recall.lesson_key)}</span></h2><p><span class="ph-pre">${plural(part.held.length, "approved decision")} from ${who} built on ${esc(recall.lesson_key)}.${first ? ` ${first}` : ""} Issue the recall to rerun each on YugabyteDB${n ? `; ${n === 1 ? "one more run" : `${n} more runs`}, decided after a recall, wait in the last slots` : ""}.</span><span class="ph-post">${plural(part.held.length, "approved decision")} from ${who} built on ${esc(recall.lesson_key)}. ${heldNote(ctx)}${waits}</span></p></div>
   <div class="rails">${rails.join("")}</div>
   ${sparedRow(ctx)}
   <div class="kicker">
-    <p>Fixing the memory fixes tomorrow. <b>Recall Notice fixes what was already approved, and catches the agent that ignores the fix.</b></p>
     <small>Every card, hash and number here comes from the API: Meko <code>context_search</code> lineage, the AMP Postgres ledger and YugabyteDB reruns. Times are UTC.</small>
   </div>`;
 }

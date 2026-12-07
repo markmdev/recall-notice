@@ -49,3 +49,9 @@ export const toolName = (t) => TOOL[t] || t;
 export function plural(n, one, many = `${one}s`) {
   return `${num(n)} ${n === 1 ? one : many}`;
 }
+
+export function prLink(url) {
+  if (!/^https:\/\/[^\s"<>]+$/i.test(String(url || ""))) return null;
+  const n = /\/pull\/(\d+)/.exec(url)?.[1];
+  return { href: url, label: n ? `PR #${n}` : "Pull request" };
+}
