@@ -1,5 +1,5 @@
 import { esc, num, pct, plural, score3, shortHash, toolName, utc } from "./fmt.js";
-import { baselineOf, baselineText, chunkVersion, hashChain, outcomeSplit, postRecallRuns, recallChain, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
+import { baselineOf, baselineText, chunkVersion, hashChain, lessonOf, lessonSeen, outcomeSplit, postRecallRuns, recallChain, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
 
 const td = (label, html, cls = "") => `<td data-label="${esc(label)}"${cls ? ` class="${cls}"` : ""}><span>${html}</span></td>`;
 const arrowSvg = `<svg width="18" height="14" viewBox="0 0 18 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 7h15M11 2l5 5-5 5"/></svg>`;
@@ -114,10 +114,15 @@ function propagationSection(results, board, details) {
       <p>Claude Code, same brief: ${claude.filter((r) => r.card.verdict === "approve").length} added the lease and passed; ${claude.filter((r) => r.card.verdict === "hold").length} left the lease key as a placeholder and was held when submitted.</p></div>`);
   }
 
+  const recalled = [...new Set(results.recalls.map((r) => r.lesson_key))].map((key) => ({ lesson: lessonOf(results, key), chain: recallChain(results, key) }));
   const rows = runs
     .map(({ card, receipt }) => {
-      const lessons = card.lessons_read.filter((l) => ["HOOK-58", "PAGE-9"].includes(l.lesson_key) && l.best_rank != null && l.best_rank <= 2);
-      const read = lessons.map((l) => `${esc(l.lesson_key)} rank ${l.best_rank} <code>${shortHash(l.memory_hash)}</code>${l.read_corrected ? " corrected" : ""}`).join("<br>");
+      const read = recalled
+        .map((c) => ({ key: c.lesson.lesson_key, seen: lessonSeen(details.get(card.decision_id), c) }))
+        .filter(({ seen }) => seen.memory && seen.memory.rank <= 2)
+        .sort((a, b) => a.seen.memory.rank - b.seen.memory.rank)
+        .map(({ key, seen }) => `${esc(key)} rank ${seen.memory.rank} <code>${shortHash(seen.hash)}</code>${seen.corrected ? " corrected" : ""}`)
+        .join("<br>");
       const v = card.verdict;
       const pill = v === "approve" ? `<span class="pill g">approve</span>` : card.flipped_by_recall_id != null ? `<span class="pill r">held</span>` : `<span class="pill k">held at submit</span>`;
       return `<tr class="${v === "approve" ? "" : "y"}">${td("Decision", `<b>${esc(card.ticket)}</b> · ${toolName(card.tool)}`, "lead")}${td("Decided", utc(card.decided_at, { seconds: true }))}${td("Read", read || "—")}${td("Rerun", receipt?.outcome === "not_applicable" ? `not rerun: ${esc(receipt.summary)}` : esc(receipt?.summary || "—"))}${td("Verdict", pill)}</tr>`;

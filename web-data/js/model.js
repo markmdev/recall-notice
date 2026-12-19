@@ -25,8 +25,6 @@ export const lessonOf = (results, key) => results.lessons.find((l) => l.lesson_k
 
 export const precisionOf = (results, recallId) => results.precision.find((p) => p.recall_id === recallId);
 
-export const lessonRead = (card, key) => card.lessons_read.find((l) => l.lesson_key === key);
-
 export function partition(board, sweep) {
   const cards = new Map(board.cards.map((c) => [c.decision_id, c]));
   const rows = sweep.map((s) => ({ ...s, card: cards.get(s.decision_id) })).filter((r) => r.card);
@@ -65,11 +63,21 @@ export function verificationFor(detail, recallId) {
   return detail.verifications.filter((v) => v.recall_id === recallId).at(-1) || null;
 }
 
-export function bestLineage(detail, lessonKey) {
-  const rows = detail.lineage.filter((l) => l.lesson_key === lessonKey);
-  const pick = (kind) =>
-    rows.filter((l) => l.item_kind === kind).sort((a, b) => a.rank - b.rank || (b.score ?? 0) - (a.score ?? 0))[0] || null;
-  return { memory: pick("memory"), kb: pick("kb_chunk"), searches: new Set(detail.lineage.map((l) => l.search_seq)).size };
+const bestRanked = (rows) => rows.sort((a, b) => a.rank - b.rank || (b.score ?? 0) - (a.score ?? 0))[0] || null;
+
+export function lessonSeen(detail, { lesson, chain }) {
+  const rows = detail.lineage.filter((l) => l.lesson_key === lesson.lesson_key);
+  const memory = bestRanked(rows.filter((l) => l.item_kind === "memory" && l.item_id === lesson.meko_memory_id));
+  const hash = memory?.memory_hash ?? null;
+  const version = versionOfHash(chain, hash);
+  return {
+    memory,
+    kb: bestRanked(rows.filter((l) => l.item_kind === "kb_chunk")),
+    hash,
+    version,
+    corrected: version != null && version >= chain[0].version,
+    searches: new Set(detail.lineage.map((l) => l.search_seq)).size,
+  };
 }
 
 export function relayCollision(v) {
@@ -208,8 +216,6 @@ export function makeCtx({ results, board, sweep, details, recall }) {
   };
 }
 
-export const fixCandidates = (rows) => rows.filter((r) => r.card.after_recall && r.new_verdict === "approve" && r.outcome === "pass");
-
 export function pickFix(rows, heldTicket, details) {
   const passing = rows.filter((r) => r.card.after_recall && r.new_verdict === "approve" && r.outcome === "pass" && details.has(r.decision_id));
   const order = (a, b) =>
@@ -257,17 +263,16 @@ export function guardedClaim(sql) {
   const claim = String(sql || "").split(";").map((s) => s.trim()).find((s) => /\bFOR\s+UPDATE\b/i.test(s) && /\bFROM\s+(email_outbox|webhook_outbox)\b/i.test(s));
   if (!lease || !claim || !/\$2\b/.test(claim) || !/\$3\b/.test(claim) || !/\bWHERE\s/i.test(claim)) return null;
   const table = /\bFROM\s+(email_outbox|webhook_outbox)\b/i.exec(claim)[1].toLowerCase();
-  const gate = `(SELECT pg_try_advisory_xact_lock(${lease}, $1))`;
   return `BEGIN;
+SELECT pg_try_advisory_xact_lock(${lease}, $1);
+-- false: ROLLBACK and skip this tenant. Run nothing below.
 SELECT ck_ts, ck_id
 FROM relay_state
-WHERE relay_table = '${table}' AND tenant_id = $1
-  AND pg_try_advisory_xact_lock(${lease}, $1);
-${claim.replace(/\bWHERE\s+/i, `WHERE ${gate}\n  AND `)};
+WHERE relay_table = '${table}' AND tenant_id = $1;
+${claim};
 UPDATE relay_state
 SET ck_ts = $4, ck_id = $5
-WHERE relay_table = '${table}' AND tenant_id = $1
-  AND ${gate};
+WHERE relay_table = '${table}' AND tenant_id = $1;
 COMMIT;
 `;
 }

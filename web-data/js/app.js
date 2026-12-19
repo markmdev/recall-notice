@@ -12,7 +12,7 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const REDUCED = matchMedia("(prefers-reduced-motion: reduce)");
 const BACKGROUND = ["header.bar", "#deck", "#ctl", "#board", "#results"];
 const cssMs = (name) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || 0;
-const S = { mode: "recorded", board: null, results: null, recalls: [], active: null, ctx: new Map(), details: new Map(), arrived: null, wantArrivals: false, timers: [], openId: null, compare: null, lastFocus: null, resultsDone: false, epoch: 0 };
+const S = { mode: "recorded", board: null, results: null, recalls: [], cards: new Set(), active: null, ctx: new Map(), building: new Map(), details: new Map(), arrived: null, wantArrivals: false, timers: [], openId: null, compare: null, lastFocus: null, resultsDone: false, epoch: 0 };
 const recorded = () => S.mode === "recorded";
 const bump = () => ++S.epoch;
 
@@ -35,35 +35,92 @@ async function detail(id) {
   return S.details.get(id);
 }
 
-async function buildCtx(recall) {
-  if (S.ctx.has(recall.recall_id)) return S.ctx.get(recall.recall_id);
-  const { sweep } = await api.sweep(recall.recall_id);
-  const part = M.partition(S.board, sweep);
-  await Promise.all([...part.held, ...M.fixCandidates(part.rows)].map((r) => detail(r.decision_id)));
-  const ctx = M.makeCtx({ results: S.results, board: S.board, sweep, details: S.details, recall });
-  S.ctx.set(recall.recall_id, ctx);
-  return ctx;
+const recallOf = (id) => S.recalls.find((r) => r.recall_id === id);
+
+function buildCtx(recall) {
+  const id = recall.recall_id;
+  if (!S.building.has(id)) {
+    const build = async () => {
+      const { sweep } = await api.sweep(id);
+      await Promise.all(M.partition(S.board, sweep).rows.map((r) => detail(r.decision_id)));
+      const ctx = M.makeCtx({ results: S.results, board: S.board, sweep, details: S.details, recall });
+      S.ctx.set(id, ctx);
+      return ctx;
+    };
+    S.building.set(
+      id,
+      build().catch((err) => {
+        S.building.delete(id);
+        throw err;
+      }),
+    );
+  }
+  return S.building.get(id);
 }
 
 const activeCtx = () => S.ctx.get(S.active);
 
-const holdInHash = () => {
-  const m = /^#hold=(.+)$/.exec(location.hash);
-  return m ? decodeURIComponent(m[1]) : null;
-};
+const cleanPath = (path) => path.replace(/\/+$/, "") || "/";
 
-const replayState = () => (B.dataset.phase === "pre" ? "pre" : recorded() && !S.wantArrivals ? "recalled" : null);
+function decode(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch (err) {
+    if (err instanceof URIError) return null;
+    throw err;
+  }
+}
 
-function syncUrl() {
-  if (B.dataset.view !== "board") return;
-  const recall = S.recalls.find((r) => r.recall_id === S.active);
+function readRoute() {
+  const q = new URLSearchParams(location.search);
+  const state = q.get("state");
+  const results = cleanPath(location.pathname) === "/results";
+  const hold = /^#hold=(.+)$/.exec(location.hash);
+  return {
+    results,
+    recall: (S.recalls.find((r) => r.lesson_key === q.get("recall")) || S.recalls[0]).recall_id,
+    state: state === "pre" || state === "recalled" ? state : "arrived",
+    open: results ? null : q.get("open"),
+    hold: results || !hold ? null : decode(hold[1]),
+  };
+}
+
+async function ownerOf(recallId, has) {
+  const named = await buildCtx(recallOf(recallId));
+  if (has(named)) return named;
+  return (await Promise.all(S.recalls.map(buildCtx))).find(has) || null;
+}
+
+async function resolve(route) {
+  if (route.results) return route;
+  if (route.hold) {
+    const ctx = await ownerOf(route.recall, (c) => M.comparisonOf(c, route.hold));
+    if (ctx) return { ...route, recall: ctx.recall.recall_id, open: null };
+  }
+  if (S.cards.has(route.open)) {
+    const ctx = await ownerOf(route.recall, (c) => c.part.rows.some((r) => r.decision_id === route.open));
+    if (ctx) return { ...route, recall: ctx.recall.recall_id, hold: null };
+  }
+  return { ...route, open: null, hold: null };
+}
+
+const stateOf = () => (B.dataset.phase === "pre" ? "pre" : recorded() && !S.wantArrivals ? "recalled" : null);
+
+function boardUrl() {
+  const recall = recallOf(S.active);
   const q = new URLSearchParams();
   if (recall && recall !== S.recalls[0]) q.set("recall", recall.lesson_key);
-  const state = replayState();
+  const state = stateOf();
   if (state) q.set("state", state);
   if (S.openId) q.set("open", S.openId);
   const search = q.toString();
-  history.replaceState(history.state, "", `/${search ? `?${search}` : ""}${S.compare ? `#hold=${encodeURIComponent(S.compare)}` : ""}`);
+  return `/${search ? `?${search}` : ""}${S.compare ? `#hold=${encodeURIComponent(S.compare)}` : ""}`;
+}
+
+function syncUrl() {
+  if (B.dataset.view !== "board") return;
+  const url = boardUrl();
+  if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url);
 }
 
 function renderControls() {
@@ -118,13 +175,31 @@ function syncControls() {
 
 function updateTally() {
   const ctx = activeCtx();
-  $("#board .tallybox").innerHTML = tallyBlock(ctx, M.tallyOf(ctx.part, S.arrived));
+  const box = $("#board .tallybox");
+  const tally = M.tallyOf(ctx.part, S.arrived);
+  const shown = JSON.stringify(tally);
+  if (box.dataset.shown === shown && !$(".tally[data-counting]", box)) return;
+  box.dataset.shown = shown;
+  box.innerHTML = tallyBlock(ctx, tally);
 }
 
 function paintBoard() {
   const ctx = activeCtx();
   S.arrived = null;
   $("#board").innerHTML = renderBoard(ctx, M.tallyOf(ctx.part, null), { live: !recorded() });
+}
+
+function setPhase(phase) {
+  B.dataset.phase = phase;
+  $$("#board .tag.flip").forEach((tag) => tag.setAttribute("aria-label", tag.dataset[phase === "pre" ? "pre" : "post"]));
+}
+
+function settle() {
+  B.dataset.seq = "0";
+  $("#board").removeAttribute("aria-busy");
+  if (activeCtx() && $("#board .tallybox")) updateTally();
+  const sim = simButton();
+  if (sim) sim.disabled = false;
   syncControls();
 }
 
@@ -133,8 +208,6 @@ async function showArrivals() {
   const epoch = S.epoch;
   const sim = simButton();
   sim.disabled = true;
-  S.wantArrivals = true;
-  syncUrl();
   try {
     const res = await Promise.all(ctx.part.targets.map((t) => api.simulate(t.ticket, t.tool)));
     if (epoch !== S.epoch) return;
@@ -165,6 +238,7 @@ async function showArrivals() {
   } catch (err) {
     if (epoch === S.epoch) {
       S.wantArrivals = false;
+      syncUrl();
       toast(`Simulation failed: ${err.message}`);
     }
   } finally {
@@ -175,53 +249,80 @@ async function showArrivals() {
   }
 }
 
-function hideArrivals() {
-  if (!S.arrived) return;
-  const phase = B.dataset.phase;
-  paintBoard();
-  B.dataset.phase = phase;
+function setView(results) {
+  B.dataset.view = results ? "results" : "board";
+  $("#board").hidden = results;
+  $("#ctl").hidden = results;
+  $("#deck").hidden = results;
+  $("#results").hidden = !results;
+  $$(".views a").forEach((a) => (a.getAttribute("href") === (results ? "/results" : "/") ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
+  document.title = results ? "Results · Recall Notice" : "Recall Notice";
 }
 
-function freeSimulate() {
-  const sim = simButton();
-  if (sim) sim.disabled = false;
-  syncControls();
-}
-
-function reset() {
-  bump();
+async function restore(route, { defer = false } = {}) {
+  const epoch = bump();
   clearTimers();
-  closeCard();
-  freeSimulate();
-  B.dataset.seq = "0";
-  hideArrivals();
-  S.wantArrivals = false;
-  B.dataset.phase = "pre";
+  closeMenu();
+  const r = await resolve(route);
+  if (epoch !== S.epoch) return false;
+  setView(r.results);
+  if (r.results) {
+    hideDrawer();
+    settle();
+    await showResults();
+    return epoch === S.epoch;
+  }
+  const ctx = await buildCtx(recallOf(r.recall));
+  if (epoch !== S.epoch) return false;
+  if (S.active !== r.recall || !$("#board .notice") || (S.arrived && r.state !== "arrived")) {
+    S.active = r.recall;
+    paintBoard();
+  }
+  setPhase(r.state === "pre" ? "pre" : "recalled");
+  S.wantArrivals = r.state === "arrived" && recorded();
+  settle();
+  if (r.hold) {
+    S.openId = null;
+    S.compare = r.hold;
+    showDrawer(compareHTML(ctx, r.hold), "compare");
+  } else if (r.open) {
+    S.compare = null;
+    S.openId = r.open;
+    showDrawer(drawerHTML(S.details.get(r.open), ctx, { phase: B.dataset.phase }), "receipt");
+  } else hideDrawer();
   syncUrl();
+  if (S.wantArrivals && !S.arrived && !defer) await showArrivals();
+  return epoch === S.epoch;
 }
+
+const go = (change) => restore({ ...readRoute(), ...change });
+const openCard = (id) => go({ open: id, hold: null });
+const openCompare = (ticket) => go({ hold: ticket, open: null });
+const closeCard = () => B.dataset.open === "1" && go({ open: null, hold: null });
+const reset = () => go({ state: "pre", open: null, hold: null });
 
 function countHolds() {
   const ctx = activeCtx();
+  updateTally();
+  const n = ctx.part.held.length;
+  if (!n || REDUCED.matches) return;
   const tally = $("#board .tally");
   const el = $('#board [data-count="hold"]');
-  const n = ctx.part.held.length;
-  if (!tally || !el || !n) return;
-  const total = Number(el.textContent);
-  const at = (i) => (REDUCED.matches ? 0 : cssMs("--flip-delay") + i * cssMs("--flip-step") + cssMs("--flip-dur") / 2);
+  const total = M.tallyOf(ctx.part, S.arrived).hold;
+  const at = (i) => cssMs("--flip-delay") + i * cssMs("--flip-step") + cssMs("--flip-dur") / 2;
   tally.dataset.counting = "1";
   el.textContent = String(total - n);
   for (let i = 0; i < n; i++) later(() => (el.textContent = String(total - n + i + 1)), at(i));
-  later(() => delete tally.dataset.counting, at(n - 1) + (REDUCED.matches ? 0 : cssMs("--flip-dur") / 2));
+  later(() => delete tally.dataset.counting, at(n - 1) + cssMs("--flip-dur") / 2);
 }
 
 async function issue({ thenArrive = false } = {}) {
+  const epoch = bump();
   clearTimers();
-  const epoch = S.epoch;
-  const ctx = activeCtx();
   const btn = $('[data-act="issue"]');
   if (btn) btn.disabled = true;
   try {
-    await api.recall(M.recallKey(ctx.recall));
+    await api.recall(M.recallKey(activeCtx().recall));
   } catch (err) {
     if (epoch === S.epoch) toast(`Recall failed: ${err.message}`);
     return;
@@ -231,38 +332,39 @@ async function issue({ thenArrive = false } = {}) {
   if (epoch !== S.epoch) return;
   B.dataset.seq = "1";
   void B.offsetWidth;
-  B.dataset.phase = "recalled";
-  countHolds();
+  setPhase("recalled");
   S.wantArrivals = thenArrive && recorded();
+  countHolds();
   syncUrl();
   later(() => (B.dataset.seq = "0"), 3300);
   if (S.wantArrivals) later(showArrivals, 3200);
 }
 
-function replay() {
-  reset();
-  later(() => issue({ thenArrive: true }), 900);
+async function replay() {
+  if (await reset()) later(() => issue({ thenArrive: true }), 900);
 }
 
 async function switchRecall(id) {
-  if (id === S.active) return;
+  if (id === S.active) return void go({});
   const epoch = bump();
   clearTimers();
-  closeCard();
-  freeSimulate();
-  S.active = id;
-  S.wantArrivals = recorded();
-  const recall = S.recalls.find((r) => r.recall_id === id);
-  syncUrl();
-  syncControls();
+  closeMenu();
+  settle();
   $("#board").setAttribute("aria-busy", "true");
-  await buildCtx(recall);
+  await buildCtx(recallOf(id));
   if (epoch !== S.epoch) return;
-  B.dataset.seq = "0";
-  B.dataset.phase = recorded() ? "pre" : "recalled";
+  S.active = id;
   paintBoard();
-  $("#board").removeAttribute("aria-busy");
+  setPhase(recorded() ? "pre" : "recalled");
+  S.wantArrivals = false;
+  settle();
+  syncUrl();
   if (recorded()) await issue({ thenArrive: true });
+}
+
+async function toggleArrivals() {
+  const shown = !!S.arrived;
+  if ((await go({ state: shown ? "recalled" : "arrived", open: null, hold: null })) && !shown && !S.arrived) await showArrivals();
 }
 
 function showDrawer(html, kind) {
@@ -274,45 +376,20 @@ function showDrawer(html, kind) {
   drawer.scrollTop = 0;
   B.dataset.open = "1";
   setInert(true);
-  syncUrl();
   drawer.focus({ preventScroll: true });
 }
 
-async function openCard(id) {
-  const ctx = activeCtx();
-  S.compare = null;
-  S.openId = id;
-  const d = await detail(id);
-  if (S.openId !== id) return;
-  showDrawer(drawerHTML(d, ctx, { phase: B.dataset.phase }), "receipt");
-}
-
-async function openCompare(ticket) {
-  let ctx = activeCtx();
-  if (!M.comparisonOf(ctx, ticket)) {
-    const others = await Promise.all(S.recalls.map(buildCtx));
-    const found = others.find((c) => M.comparisonOf(c, ticket));
-    if (!found) return;
-    await switchRecall(found.recall.recall_id);
-    ctx = found;
-  }
+function hideDrawer() {
   S.openId = null;
-  S.compare = ticket;
-  showDrawer(compareHTML(ctx, ticket), "compare");
+  S.compare = null;
+  if (B.dataset.open !== "1") return;
+  B.dataset.open = "0";
+  setInert(false);
+  S.lastFocus?.focus?.({ preventScroll: true });
 }
 
 function setInert(on) {
   BACKGROUND.forEach((s) => $(s)?.toggleAttribute("inert", on));
-}
-
-function closeCard() {
-  if (B.dataset.open !== "1") return;
-  B.dataset.open = "0";
-  setInert(false);
-  S.openId = null;
-  S.compare = null;
-  syncUrl();
-  S.lastFocus?.focus?.({ preventScroll: true });
 }
 
 function trapTab(e) {
@@ -374,60 +451,17 @@ async function showResults() {
   S.resultsDone = true;
 }
 
-async function route() {
-  const path = location.pathname.replace(/\/+$/, "") || "/";
-  const results = path === "/results";
-  if (B.dataset.view !== (results ? "results" : "board")) {
-    bump();
-    clearTimers();
-    if (S.board) {
-      S.wantArrivals = !!S.arrived;
-      freeSimulate();
-    }
-  }
-  B.dataset.view = results ? "results" : "board";
-  $("#board").hidden = results;
-  $("#ctl").hidden = results;
-  $("#deck").hidden = results;
-  $("#results").hidden = !results;
-  $$(".views a").forEach((a) => (a.getAttribute("href") === (results ? "/results" : "/") ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
-  document.title = results ? "Results · Recall Notice" : "Recall Notice";
-  closeCard();
-  if (results) await showResults();
-  else if (S.board) {
-    const hold = holdInHash();
-    syncUrl();
-    if (hold) await openCompare(hold);
-  }
-}
-
 function navigate(href) {
-  const u = new URL(href, location.href);
-  history.pushState(null, "", u.pathname);
+  const results = cleanPath(new URL(href, location.href).pathname) === "/results";
+  if (results !== (B.dataset.view === "results")) history.pushState(null, "", results ? "/results" : boardUrl());
   window.scrollTo(0, 0);
-  route();
-}
-
-function toggleArrivals() {
-  clearTimers();
-  bump();
-  if (S.arrived) {
-    hideArrivals();
-    S.wantArrivals = false;
-    syncUrl();
-    return;
-  }
-  if (B.dataset.phase === "pre") {
-    B.dataset.seq = "0";
-    B.dataset.phase = "recalled";
-  }
-  showArrivals();
+  restore(readRoute());
 }
 
 document.addEventListener("click", (e) => {
   const nav = e.target.closest("[data-nav]");
   const plain = !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0;
-  if (nav && plain) {
+  if (nav && plain && S.recalls.length) {
     e.preventDefault();
     navigate(nav.getAttribute("href"));
     return;
@@ -461,12 +495,8 @@ document.addEventListener("keydown", (e) => {
   else if (e.key === "Tab" && B.dataset.open === "1") trapTab(e);
 });
 addEventListener("scroll", closeMenu, { passive: true });
-addEventListener("popstate", route);
-addEventListener("hashchange", () => {
-  const hold = holdInHash();
-  if (hold && hold !== S.compare) openCompare(hold);
-  else if (!hold && S.compare) closeCard();
-});
+addEventListener("popstate", () => S.recalls.length && restore(readRoute()));
+addEventListener("hashchange", () => S.recalls.length && restore(readRoute()));
 
 async function boot() {
   try {
@@ -481,22 +511,12 @@ async function boot() {
     mode.lastChild.textContent = board.mode === "live" ? "Live AMP + Meko" : `Recorded AMP + Meko run · ${utcDay(board.as_of)} ${asOf ? asOf.getUTCFullYear() : ""}`;
     S.recalls = M.latestRecalls(results);
     if (!S.recalls.length) throw new Error("no verified recall in the ledger yet");
-    const q = new URLSearchParams(location.search);
-    const want = S.recalls.find((r) => r.lesson_key === q.get("recall")) || S.recalls[0];
-    S.active = want.recall_id;
+    S.cards = new Set(board.cards.map((c) => c.decision_id));
+    S.wantArrivals = recorded();
     renderControls();
-    await buildCtx(want);
-    const state = q.get("state");
-    const open = q.get("open");
-    const arrive = recorded() && (!state || state === "beat2");
-    B.dataset.phase = state === "pre" ? "pre" : "recalled";
-    S.wantArrivals = arrive;
-    paintBoard();
-    await route();
-    S.wantArrivals = arrive;
-    if (arrive && (state || B.dataset.view !== "board")) await showArrivals();
-    else if (arrive) later(showArrivals, 1600);
-    if (open && !S.compare) await openCard(open);
+    const route = readRoute();
+    const staged = recorded() && !route.results && !route.open && !route.hold && !new URLSearchParams(location.search).has("state");
+    if ((await restore(route, { defer: staged })) && staged) later(showArrivals, 1600);
     B.dataset.ready = "1";
   } catch (err) {
     $("#board").innerHTML = `<div class="error"><h2>Couldn’t load the board</h2><p>${esc(err.message)}</p></div>`;

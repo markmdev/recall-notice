@@ -1,5 +1,5 @@
 import { esc, num, parseTime, pct, plural, prLink, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
-import { baselineOf, baselineText, bestLineage, firstHold, hashChain, ledgerOf, lessonRead, outcomeSplit, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor, versionOfHash } from "./model.js";
+import { baselineOf, baselineText, firstHold, hashChain, ledgerOf, lessonSeen, outcomeSplit, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
 import { collisionSVG, ledgerKey, ledgerSVG, scanSVG } from "./viz.js";
 
 export const ICON = {
@@ -48,7 +48,10 @@ export function historyLine(ctx) {
     .map((r) => `${recallNo(r.recall_id)} (v${r.version}, ${utcClock(r.recalled_at)} UTC) ${r.sweep.verified_on_database ? `held ${num(r.sweep.held)} decisions after YugabyteDB reruns` : `first held ${num(r.sweep.held)} decisions on the usage test alone`}`)
     .join("; ");
   const head = `${recallNo(recall.recall_id)} (v${recall.version}, ${utcClock(recall.recalled_at)} UTC)`;
-  return `<p class="hist"><span class="ph-pre">${before}. Next: ${head} amends it — ${esc(reasonText(recall))} — and reruns all ${num(part.rows.length)} on YugabyteDB.</span><span class="ph-post">${before}; ${head} amended it — ${esc(reasonText(recall))} — and reran all ${num(part.rows.length)} on YugabyteDB.</span></p>`;
+  const split = outcomeSplit(part.rows);
+  const swept = num(part.rows.length);
+  const tested = num(split.fail + split.pass);
+  return `<p class="hist"><span class="ph-pre">${before}. Next: ${head} amends it — ${esc(reasonText(recall))} — sweeps all ${swept} and reruns ${tested} on YugabyteDB${split.na ? `; ${num(split.na)} have no applicable test` : ""}.</span><span class="ph-post">${before}; ${head} amended it — ${esc(reasonText(recall))} — swept all ${swept} and reran ${tested} on YugabyteDB: ${num(split.fail)} failed, ${num(split.pass)} passed${split.na ? `; ${num(split.na)} had no applicable test` : ""}.</span></p>`;
 }
 
 const prChip = (card) => {
@@ -196,18 +199,13 @@ export function fixLine(ctx) {
   return "";
 }
 
-function readLine(card, detail, ctx, { late = false, strike = false } = {}) {
-  const key = ctx.recall.lesson_key;
-  const r = lessonRead(card, key);
-  const lin = bestLineage(detail, key);
-  const rank = r?.best_rank ?? lin.memory?.rank;
-  const hash = r?.memory_hash || lin.memory?.memory_hash;
-  const v = versionOfHash(ctx.chain, hash);
-  const ver = v == null ? esc(key) : `v${v}`;
-  if (late || r?.read_corrected) {
-    return `<span class="read">read <b>corrected ${ver}</b> · rank <b>${rank}</b><br><span class="cur">${shortHash(hash)}</span>${lin.kb ? ` · rerank ${score3(lin.kb.score)}` : ""}</span>`;
+function readLine(detail, ctx, { strike = false } = {}) {
+  const { memory, kb, hash, version, corrected } = lessonSeen(detail, ctx);
+  const ver = version == null ? esc(ctx.recall.lesson_key) : `v${version}`;
+  if (corrected) {
+    return `<span class="read">read <b>corrected ${ver}</b> · rank <b>${memory.rank}</b><br><span class="cur">${shortHash(hash)}</span>${kb ? ` · rerank ${score3(kb.score)}` : ""}</span>`;
   }
-  return `<span class="read">read <b>${ver}</b> ${strike && hash !== ctx.lesson.memory_hash ? `<s>${shortHash(hash)}</s>` : shortHash(hash)} · rank <b>${rank}</b></span>`;
+  return `<span class="read">read <b>${ver}</b> ${strike && hash !== ctx.lesson.memory_hash ? `<s>${shortHash(hash)}</s>` : shortHash(hash)} · rank <b>${memory?.rank}</b></span>`;
 }
 
 const whoLine = (card) => `<span class="who"><b>${toolName(card.tool)}</b> · ${utcDay(card.decided_at)} · ${utcClock(card.decided_at)}<span class="wide"> UTC</span></span>`;
@@ -225,7 +223,7 @@ function holdFace(row, detail, ctx, { late = false } = {}) {
     <span class="state">Hold</span>
     <span class="tk">${esc(card.ticket)}</span>
     ${whoLine(card)}${prChip(card)}
-    ${readLine(card, detail, ctx, { late, strike: true })}
+    ${readLine(detail, ctx, { strike: true })}
     ${viz.html}
     <span class="big">${viz.big}</span>
   </span>`;
@@ -242,7 +240,7 @@ function okFace(row, detail, ctx) {
     <span class="state">Approved</span>
     <span class="tk">${esc(card.ticket)}</span>
     ${whoLine(card)}${prChip(card)}
-    ${readLine(card, detail, ctx)}
+    ${readLine(detail, ctx)}
     <span class="rule"></span>
     <span class="okbody">Built on ${esc(ctx.recall.lesson_key)} and passed the approval check.</span>
     <span class="okfoot">${foot}</span>
@@ -256,7 +254,7 @@ function arrivalOkFace(row, detail, ctx) {
     <span class="state">Approved</span>
     <span class="tk">${esc(card.ticket)}</span>
     ${whoLine(card)}${prChip(card)}
-    ${readLine(card, detail, ctx, { late: true })}
+    ${readLine(detail, ctx)}
     ${viz.html}
     <span class="big">${viz.big}</span>
     <span class="okfoot">Passed the same rerun on YugabyteDB.</span>
@@ -266,7 +264,8 @@ function arrivalOkFace(row, detail, ctx) {
 const ariaFor = (row, verdict) => `${row.card.ticket}, ${toolName(row.card.tool)}, ${verdict}: open trace`;
 
 export function heldTag(row, detail, ctx, i) {
-  return `<div class="slot"><button class="tag flip" style="--i:${i}" data-card="${esc(row.decision_id)}" aria-label="${esc(ariaFor(row, "on hold"))}">
+  const held = esc(ariaFor(row, "on hold"));
+  return `<div class="slot"><button class="tag flip" style="--i:${i}" data-card="${esc(row.decision_id)}" data-pre="${esc(ariaFor(row, "approved"))}" data-post="${held}" aria-label="${held}">
     <span class="tin">${okFace(row, detail, ctx)}${holdFace(row, detail, ctx)}</span></button></div>`;
 }
 
@@ -274,14 +273,15 @@ export function arrivalTag(row, detail, ctx) {
   const held = row.new_verdict === "hold";
   const r = arrivedAfter(ctx, row.card);
   const after = r ? `decided after recall ${recallNo(r.recall_id)}` : "arrived after the recall";
-  return `<button class="tag arrive" data-card="${esc(row.decision_id)}" aria-label="${esc(ariaFor(row, held ? `${after}, on hold` : `${after}, approved`))}"><span class="tin">${held ? holdFace(row, detail, ctx, { late: true }) : arrivalOkFace(row, detail, ctx)}</span></button>`;
+  return `<button class="tag arrive${held ? "" : " ok"}" data-card="${esc(row.decision_id)}" aria-label="${esc(ariaFor(row, held ? `${after}, on hold` : `${after}, approved`))}"><span class="tin">${held ? holdFace(row, detail, ctx, { late: true }) : arrivalOkFace(row, detail, ctx)}</span></button>`;
 }
 
 function ghost(ctx, target, live) {
   const r = arrivedAfter(ctx, target.card);
   const who = `${toolName(target.card.tool)} on ${esc(target.card.ticket)}`;
   const body = `<span class="dot"></span><span class="cond">To arrive</span><span class="gp">${who}${r ? `, decided after ${recallNo(r.recall_id)} (v${r.version}, ${utcClock(r.recalled_at)}&nbsp;UTC)` : ""}. In this sweep.</span>`;
-  const inner = live ? `<div class="ghost">${body}</div>` : `<button class="ghost" data-act="arrive" aria-label="Bring in ${who}, a run decided after a recall">${body}<span class="cta">Bring it in</span></button>`;
+  const cls = target.new_verdict === "hold" ? "ghost" : "ghost ok";
+  const inner = live ? `<div class="${cls}">${body}</div>` : `<button class="${cls}" data-act="arrive" aria-label="Bring in ${who}, a run decided after a recall">${body}<span class="cta">Bring it in</span></button>`;
   return `<div class="slot" data-arrival="${esc(target.decision_id)}">${inner}</div>`;
 }
 
@@ -292,7 +292,7 @@ export function fixStrip(ctx) {
   const f = ctx.fix.card;
   return `<a class="fixstrip" href="#hold=${encodeURIComponent(ticket)}" data-hold="${esc(ticket)}">
     <span class="k">${ICON.check}Tested fix</span>
-    <span class="t">${line} <small>${toolName(f.tool)} on ${esc(f.ticket)}, ${lessonRead(f, ctx.recall.lesson_key)?.read_corrected ? "after reading the corrected lesson" : "decided after the recall"}</small></span>
+    <span class="t">${line} <small>${toolName(f.tool)} on ${esc(f.ticket)}, ${lessonSeen(ctx.fix.detail, ctx).corrected ? "after reading the corrected lesson" : "decided after the recall"}</small></span>
     <span class="go">${esc(ticket)}: fail → lesson → fix${ICON.arrow}</span>
   </a>`;
 }
@@ -304,12 +304,12 @@ const MINI = {
 };
 
 function miniTag(row, ctx) {
-  const r = lessonRead(row.card, ctx.recall.lesson_key);
+  const rank = lessonSeen(ctx.details.get(row.decision_id), ctx).memory?.rank;
   const kind = row.new_verdict !== "approve" ? "grey" : row.outcome === "pass" ? "pass" : "na";
   const later = decidedAfter(ctx.recall, row.card);
   const cls = ["mtag", kind, row.card.after_recall ? "after" : "", later ? "later" : ""].filter(Boolean).join(" ");
   const label = `${row.card.ticket}, ${toolName(row.card.tool)}, ${MINI[kind].says}${later ? `, decided after ${recallNo(ctx.recall.recall_id)}` : ""}: open trace`;
-  return `<button class="${cls}" data-card="${esc(row.decision_id)}" aria-label="${esc(label)}" title="${esc(label)}">${MINI[kind].icon}<b>${row.card.tool === "codex" ? "Codex" : "Claude"}</b><small>${r?.best_rank != null ? `rank ${r.best_rank}` : "—"}</small></button>`;
+  return `<button class="${cls}" data-card="${esc(row.decision_id)}" aria-label="${esc(label)}" title="${esc(label)}">${MINI[kind].icon}<b>${row.card.tool === "codex" ? "Codex" : "Claude"}</b><small>${rank != null ? `rank ${rank}` : "—"}</small></button>`;
 }
 
 function submitLegend(ctx, row) {
@@ -351,7 +351,8 @@ function heldNote(ctx) {
   const runs = part.held.map((r) => verificationFor(details.get(r.decision_id), recall.recall_id)?.ran_at).filter(Boolean).sort();
   const span = runs.length ? (utcClock(runs[0]) === utcClock(runs.at(-1)) ? `at ${utcClock(runs[0])} UTC` : `at ${utcClock(runs[0])}–${utcClock(runs.at(-1))} UTC`) : "";
   const pre = firstHeldText(ctx);
-  return `${pre ? `${pre} ` : ""}Recall ${recallNo(recall.recall_id)} (v${recall.version}) reran each on YugabyteDB ${span}`.trim();
+  const which = part.held.length === 1 ? "this hold" : `these ${num(part.held.length)} holds`;
+  return `${pre ? `${pre} ` : ""}Recall ${recallNo(recall.recall_id)} (v${recall.version}) reran ${which} on YugabyteDB ${span}`.trim();
 }
 
 export function renderBoard(ctx, tally = tallyOf(ctx.part, null), { live = false } = {}) {

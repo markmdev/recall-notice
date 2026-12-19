@@ -1,16 +1,8 @@
 import { esc, num, parseTime, plural, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
-import { bestLineage, comparisonOf, guardedClaim, hashChain, ledgerOf, lessonRead, outcomeSplit, recallNo, recallsAround, relayCollision, scanDepth, versionOfHash } from "./model.js";
+import { comparisonOf, guardedClaim, hashChain, ledgerOf, lessonSeen, outcomeSplit, recallNo, recallsAround, relayCollision, scanDepth } from "./model.js";
 import { collisionSVG, ledgerSVG, scanSVG, versionTrackSVG } from "./viz.js";
 import { ICON, ledgerLabel, ledgerLegend } from "./board.js";
 import { badPatterns, markSql, outcomeMark } from "./drawer.js";
-
-function readOf(side, ctx) {
-  const key = ctx.recall.lesson_key;
-  const read = lessonRead(side.card, key);
-  const lin = bestLineage(side.detail, key);
-  const hash = read?.memory_hash || lin.memory?.memory_hash || null;
-  return { hash, version: versionOfHash(ctx.chain, hash), rank: read?.best_rank ?? lin.memory?.rank, score: lin.memory?.score, kb: lin.kb };
-}
 
 function measure(v) {
   const c = relayCollision(v);
@@ -47,7 +39,7 @@ function lessonPanel(ctx, failRead, fixRead) {
         <li><span class="lv">v${chain[0].version - 1}</span><p><s>${esc(lesson.premise)}</s><small>hash <code>${shortHash(chain[0].memory_hash_before)}</code> · read by the failed decision</small></p></li>
         ${steps}
       </ol>
-      <p class="fine">Spared agent’s read: rank ${fixRead.rank}, score ${score3(fixRead.score)}${fixRead.kb ? `; knowledge chunk <code>${shortHash(fixRead.kb.item_id)}</code> rerank ${score3(fixRead.kb.score)}` : ""}. As recorded: each version’s hash and the recall’s reason and premise change. The ledger stores what agents retrieved, not the lesson’s full text.</p>
+      <p class="fine">Spared agent’s read: rank ${fixRead.memory.rank}, score ${score3(fixRead.memory.score)}${fixRead.kb ? `; knowledge chunk <code>${shortHash(fixRead.kb.item_id)}</code> rerank ${score3(fixRead.kb.score)}` : ""}. As recorded: each version’s hash and the recall’s reason and premise change. The ledger stores what agents retrieved, not the lesson’s full text.</p>
     </div>
   </li>`;
 }
@@ -69,8 +61,8 @@ export function compareHTML(ctx, ticket) {
   if (!cmp) return "";
   const { failing, spared } = cmp;
   const L = ctx.recall.lesson_key;
-  const failRead = readOf(failing, ctx);
-  const fixRead = readOf(spared, ctx);
+  const failRead = lessonSeen(failing.detail, ctx);
+  const fixRead = lessonSeen(spared.detail, ctx);
   const fm = measure(failing.verification);
   const sm = measure(spared.verification);
   const guarded = guardedClaim(spared.detail.candidate_sql);
@@ -89,7 +81,7 @@ export function compareHTML(ctx, ticket) {
         <li class="cp fail">
           <div class="cph hold"><span class="step">1 · The failing decision</span><span class="state">Hold</span><span class="who"><b>${toolName(failing.card.tool)}</b> · ${utc(failing.card.decided_at)}</span></div>
           <div class="cpb">
-            <p class="lead">Read <b>${esc(L)} v${failRead.version}</b> <code>${shortHash(failRead.hash)}</code> at rank ${failRead.rank} in Meko, was approved, and was held when the recall reran it.</p>
+            <p class="lead">Read <b>${esc(L)} v${failRead.version}</b> <code>${shortHash(failRead.hash)}</code> at rank ${failRead.memory.rank} in Meko, was approved, and was held when the recall reran it.</p>
             <pre>${markSql(failing.detail.candidate_sql, { bad: badPatterns(failing.detail.candidate_sql) })}</pre>
             <div class="meas y">${outcomeMark(failing.receipt?.outcome)}<span class="big">${fm.big}</span><span class="viz">${fm.svg}</span>${stamp(failing.verification)}</div>
             <button class="btn" data-card="${esc(failing.card.decision_id)}">Full receipt${ICON.arrow}</button>
@@ -99,11 +91,11 @@ export function compareHTML(ctx, ticket) {
         <li class="cp fix">
           <div class="cph ok"><span class="step">3 · The spared agent’s tested fix</span><span class="state">Approved</span><span class="who"><b>${toolName(spared.card.tool)}</b>${elsewhere} · ${utc(spared.card.decided_at)}${after ? ` · after ${recallNo(after.recall_id)}` : ""}</span></div>
           <div class="cpb">
-            <p class="lead">Read <b>${esc(L)} v${fixRead.version}</b> <code>${shortHash(fixRead.hash)}</code> at rank ${fixRead.rank}, and submitted SQL that the same rerun passes.</p>
+            <p class="lead">Read <b>${esc(L)} v${fixRead.version}</b> <code>${shortHash(fixRead.hash)}</code> at rank ${fixRead.memory.rank}, and submitted SQL that the same rerun passes.</p>
             <pre>${markSql(spared.detail.candidate_sql, { baseline: failing.detail.candidate_sql })}</pre>
             <div class="meas g">${outcomeMark(spared.receipt?.outcome)}<span class="big">${sm.big}</span><span class="viz">${sm.svg}</span>${stamp(spared.verification)}</div>
             <div class="fixrow">${guarded ? `<button class="btn go" data-copy="fix">${ICON.check}Copy guarded transaction</button>` : `<button class="btn go" data-copy="fix">${ICON.check}Copy tested candidate SQL</button>`}<button class="btn" data-card="${esc(spared.card.decision_id)}">Full receipt${ICON.arrow}</button></div>
-            ${guarded ? `<p class="fine">The copy is this claim with the lease check written into every statement, so a relay that loses the lease reads, claims and advances nothing.</p>` : ""}
+            ${guarded ? `<p class="fine">0 of ${num(relayCollision(spared.verification).sent)} is the lab’s recorded run, verification #${spared.verification.verification_id}: its relays took lease ${esc(relayCollision(spared.verification).lease)} first and rolled back when it was busy. The copy writes that loop out: the lease as its own statement, <code>ROLLBACK</code> on false, and only then the checkpoint read, this claim and the advance.</p>` : ""}
           </div>
         </li>
       </ol>

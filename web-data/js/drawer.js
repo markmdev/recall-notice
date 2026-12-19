@@ -1,5 +1,5 @@
 import { esc, num, plural, prLink, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
-import { OUTCOME, answerNote, bestLineage, comparisonOf, firstHold, guardedClaim, hashChain, lessonRead, receiptFor, recallName, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
+import { OUTCOME, answerNote, comparisonOf, firstHold, guardedClaim, hashChain, lessonSeen, receiptFor, recallName, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
 import { collisionLegend, collisionSVG, scanSVG } from "./viz.js";
 import { ICON } from "./board.js";
 
@@ -104,8 +104,8 @@ function plainLine(card, detail, ctx, v, receipt, { hold, atSubmit }) {
 const HARNESS = {
   relay: (v) =>
     v.params?.lease_class
-      ? `The lab took this SQL’s claim and lease class and ran them in its own two-relay loop on tenant ${esc(v.params?.tenant ?? 7)}: <code>BEGIN</code>; <code>pg_try_advisory_xact_lock(${esc(v.params.lease_class)}, tenant)</code>, with <code>ROLLBACK</code> and a retry when it returns false; the claim; a simulated ${esc(v.params?.send_s ?? 1)} s send; the checkpoint advance; <code>COMMIT</code>.`
-      : `The lab took this SQL’s claim and ran it in its own two-relay loop on tenant ${esc(v.params?.tenant ?? 7)}: <code>BEGIN</code>; the claim; a simulated ${esc(v.params?.send_s ?? 1)} s send; the checkpoint advance; <code>COMMIT</code>. This SQL takes no lease.`,
+      ? `The lab took this SQL’s claim and lease class and ran them in its own two-relay loop on tenant ${esc(v.params?.tenant ?? 7)}: <code>BEGIN</code>; <code>pg_try_advisory_xact_lock(${esc(v.params.lease_class)}, tenant)</code>, with <code>ROLLBACK</code> and a retry when it returns false; the checkpoint read; the claim; a simulated ${esc(v.params?.send_s ?? 1)} s send; the checkpoint advance; <code>COMMIT</code>.`
+      : `The lab took this SQL’s claim and ran it in its own two-relay loop on tenant ${esc(v.params?.tenant ?? 7)}: <code>BEGIN</code>; the checkpoint read; the claim; a simulated ${esc(v.params?.send_s ?? 1)} s send; the checkpoint advance; <code>COMMIT</code>. This SQL takes no lease.`,
   cursor: () => `The lab ran this SQL’s audit query under <code>EXPLAIN (ANALYZE, DIST)</code> at page depths 2,000 and 50,000.`,
 };
 
@@ -126,17 +126,16 @@ const byId = (ctx, id) => ctx.chain.find((r) => r.recall_id === id) || null;
 export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
   const card = detail.card;
   const L = ctx.recall.lesson_key;
-  const receipt = receiptFor(detail, ctx.recall.recall_id) || detail.reruns.at(-1) || null;
+  const receipt = receiptFor(detail, ctx.recall.recall_id);
   const v = receipt ? verificationFor(detail, receipt.recall_id) : null;
-  const read = lessonRead(card, L);
-  const lin = bestLineage(detail, L);
-  const seen = read?.memory_hash || lin.memory?.memory_hash || null;
+  const read = lessonSeen(detail, ctx);
+  const seen = read.hash;
   const current = ctx.lesson.memory_hash;
   const tool = toolName(card.tool);
   const flipped = card.flipped_by_recall_id != null;
   const hold = card.verdict === "hold";
   const atSubmit = hold && !flipped;
-  const rank = read?.best_rank ?? lin.memory?.rank;
+  const rank = read.memory?.rank;
   const around = recallsAround(ctx.chain, card.decided_at);
   const sweptBy = byId(ctx, receipt?.recall_id) || ctx.recall;
   const first = flipped ? firstHold(detail) : null;
@@ -156,14 +155,13 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
   else if (card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>read the corrected lesson at rank ${rank}</b> and submitted SQL that passes. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
   else sentence = `${tool} read ${esc(L)} at rank ${rank}, but <b>didn’t build on it</b>. Ended approved.`;
 
-  const q = lin.memory ? detail.lineage.find((l) => l.search_seq === lin.memory.search_seq)?.query : detail.lineage[0]?.query;
   const searchStep = step(null, "", "What the agent read in Meko", `
-    <p>Before writing SQL, ${tool}${card.model ? ` (<code>${esc(card.model)}</code>)` : ""} ran ${plural(detail.search_count || lin.searches, "context_search", "context_searches")} on the team datapack as <code>${esc(card.agent_id)}</code>. The ledger stores search order, rank and score, not a time per search.</p>
+    <p>Before writing SQL, ${tool}${card.model ? ` (<code>${esc(card.model)}</code>)` : ""} ran ${plural(detail.search_count || read.searches, "context_search", "context_searches")} on the team datapack as <code>${esc(card.agent_id)}</code>. The ledger stores search order, rank and score, not a time per search.</p>
     <dl class="kv">
-      ${q ? `<dt>Query</dt><dd class="q">“${esc(q)}”</dd>` : ""}
-      ${lin.memory ? `<dt>Memory</dt><dd><span class="chip">${shortHash(lin.memory.item_id)}</span> ${esc(L)} at <b>rank ${lin.memory.rank}</b>, score ${score3(lin.memory.score)}</dd>` : ""}
-      ${lin.kb ? `<dt>Knowledge</dt><dd>chunk <span class="chip">${shortHash(lin.kb.item_id)}</span> rank ${lin.kb.rank}, rerank <b>${score3(lin.kb.score)}</b></dd>` : ""}
-      <dt>Hash seen</dt><dd><span class="chip ${seen === current ? "y" : read?.read_corrected ? "" : "s"}">${shortHash(seen)}</span> ${seen === current ? "the current version" : `${read?.read_corrected ? "corrected, since amended; " : "stale; "}current is <span class="chip y">${shortHash(current)}</span>`}</dd>
+      ${read.memory ? `<dt>Query</dt><dd class="q">“${esc(read.memory.query)}”</dd>
+      <dt>Memory</dt><dd><span class="chip">${shortHash(read.memory.item_id)}</span> ${esc(L)} at <b>rank ${rank}</b>, score ${score3(read.memory.score)}</dd>` : ""}
+      ${read.kb ? `<dt>Knowledge</dt><dd>chunk <span class="chip">${shortHash(read.kb.item_id)}</span> rank ${read.kb.rank}, rerank <b>${score3(read.kb.score)}</b></dd>` : ""}
+      <dt>Hash seen</dt><dd><span class="chip ${seen === current ? "y" : read.corrected ? "" : "s"}">${shortHash(seen)}</span> ${seen === current ? "the current version" : `${read.corrected ? "corrected, since amended; " : "stale; "}current is <span class="chip y">${shortHash(current)}</span>`}</dd>
       <dt>Lesson by</dt><dd><code>${esc(ctx.lesson.author_agent)}</code>, approved by ${esc(ctx.lesson.approved_by || "—")}</dd>
       ${ctx.lesson.artifact_sha256 ? `<dt>Evidence</dt><dd>artifact sha-256 <span class="chip">${shortHash(ctx.lesson.artifact_sha256)}</span></dd>` : ""}
     </dl>`);
@@ -184,7 +182,7 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
     <p>${esc(shownRecall.recalled_by || "The maintainer")}: ${esc(shownRecall.reason)}. The memory was updated in place under the same id. In this recording, every Claude Code and Codex run decided after a recall retrieved the corrected text.</p>
     <dl class="kv">
       <dt>Memory</dt><dd><span class="chip">${shortHash(ctx.lesson.meko_memory_id)}</span> one id, every version</dd>
-      <dt>Versions</dt><dd>${chainChips(ctx, seen, read?.read_corrected)}</dd>
+      <dt>Versions</dt><dd>${chainChips(ctx, seen, read.corrected)}</dd>
       ${shownRecall.kb_document_id ? `<dt>Knowledge</dt><dd>doc <span class="chip">${shortHash(shownRecall.kb_document_id)}</span> ${plural(shownRecall.kb_chunks ?? 0, "chunk")}${shownRecall.superseded_kb_document_id ? `, replaced <span class="chip s">${shortHash(shownRecall.superseded_kb_document_id)}</span>` : ""}</dd>` : ""}
       ${shownRecall.trace_message_id ? `<dt>Trace</dt><dd>message <span class="chip">${shortHash(shownRecall.trace_message_id)}</span> appended to the lesson’s decision trace</dd>` : ""}
     </dl>
@@ -214,11 +212,11 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
       <p>${toolName(fix.card.tool)} wrote this after the recall, on ${esc(fix.card.ticket)} (${utc(fix.card.decided_at)}). ${receipt?.outcome === "fail" ? "The same rerun passed it." : "Its YugabyteDB rerun passed."}</p>
       ${guarded
         ? `<h4 class="sqlh">Guarded transaction · what Copy gives you</h4><pre class="guarded">${markSql(guarded, { baseline: fix.detail.candidate_sql })}</pre>
-      <p class="s">Every statement checks the lease. A busy lease returns no checkpoint row and claims nothing: <code>COMMIT</code> and move to the next tenant, never wait. Bind the checkpoint row as <code>$2, $3</code> and, after sending, the last sent <code>(enqueued_at, msg_id)</code> as <code>$4, $5</code>. <code>COMMIT</code> releases the lease.</p>
+      <p class="s">The lease is its own statement, before anything is read. If it returns <code>false</code>, <code>ROLLBACK</code> and move to the next tenant: never read the checkpoint without it, never wait. On <code>true</code>, bind the checkpoint row as <code>$2, $3</code> and, after sending, the last sent <code>(enqueued_at, msg_id)</code> as <code>$4, $5</code>. <code>COMMIT</code> releases the lease.</p>
       <h4 class="sqlh">Agent’s candidate SQL · decision <code>${esc(fix.card.decision_id)}</code></h4>${raw}`
         : raw}
       ${fm.trace}${fm.nums}
-      <p class="s contract">${HARNESS[fm.kind](fix.verification)} ${guarded ? "The guarded transaction writes that lease check into the SQL itself, so a pasted copy can’t claim rows without the lease. The agent’s raw SQL calls the lease but ignores a false result." : "The copy is the candidate SQL as the agent wrote it."}</p>
+      <p class="s contract">${HARNESS[fm.kind](fix.verification)} ${guarded ? `The numbers above are that recorded run, verification #${fix.verification.verification_id}. The guarded transaction is the same loop written out in order; a relay that reads on after a false lease is outside what was measured. The agent’s raw SQL calls the lease and stops there.` : "The copy is the candidate SQL as the agent wrote it."}</p>
       <div class="fixrow">${guarded ? `<button class="btn go" data-copy="fix">${ICON.check}Copy guarded transaction</button><button class="btn" data-copy="raw">Copy agent’s raw SQL</button>` : `<button class="btn go" data-copy="fix">${ICON.check}Copy tested candidate SQL</button>`}<span>Decision <code>${esc(fix.card.decision_id)}</code> · verification #${fix.verification.verification_id}</span></div>`);
   } else {
     const from = receipt?.old_verdict || card.original_verdict;

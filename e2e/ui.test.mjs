@@ -1,60 +1,13 @@
-import { after, before, describe, test } from "node:test";
+import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { chromium, devices } from "playwright";
 import { readFile } from "node:fs/promises";
-import { startServer } from "./server.mjs";
+import { BASE, FOLDS, VIEWPORTS, counted, menu, open, phase, reload, rig, settle } from "./kit.mjs";
 
-const PORT = Number(process.env.E2E_PORT || 8799);
-const KIND = process.env.E2E_SERVER || "fastapi";
-const BASE = `http://127.0.0.1:${PORT}`;
-const VIEWPORTS = {
-  "desktop 1440": { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
-  "iPhone 13": { ...devices["iPhone 13"], defaultBrowserType: undefined },
-};
-const FOLDS = {
-  "desktop 1440×900": { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
-  "phone 390×844": { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true },
-};
+rig();
 
-let server;
-let browser;
-
-before(async () => {
-  server = await startServer({ port: PORT, kind: KIND });
-  browser = await chromium.launch();
-});
-
-after(async () => {
-  await browser?.close();
-  await server?.stop();
-});
-
-async function open(name, path, { setup, ...extra } = {}) {
-  const context = await browser.newContext({ ...(VIEWPORTS[name] || FOLDS[name]), permissions: ["clipboard-read", "clipboard-write"], ...extra });
-  const page = await context.newPage();
-  if (setup) await setup(page);
-  const problems = [];
-  page.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text()}`));
-  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
-  page.on("requestfailed", (r) => problems.push(`failed: ${r.url()} ${r.failure()?.errorText}`));
-  page.on("response", (r) => r.status() >= 400 && problems.push(`${r.status()}: ${r.url()}`));
-  await page.goto(BASE + path);
-  await page.waitForSelector('body[data-ready="1"]');
-  return { page, context, problems };
-}
-
-const phase = (page) => page.evaluate(() => document.body.dataset.phase);
 const GUARDED = await readFile(new URL("../examples/mail-77-outbox.sql", import.meta.url), "utf8");
 const DECK = "When shared agent advice turns out wrong, Recall Notice reopens every approval built on it — and catches any agent that ignores the fix.";
-const counted = (page) => page.waitForFunction(() => !document.querySelector("#board .tally[data-counting]"));
-const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 const SIM = '#opts [data-act="simulate"]';
-
-async function menu(page, act) {
-  await page.evaluate(() => scrollTo(0, 0));
-  await page.locator("#more").click();
-  await page.locator(`#opts [data-act="${act}"]`).click();
-}
 
 const replayState = (page) =>
   page.evaluate(() => ({
@@ -64,19 +17,6 @@ const replayState = (page) =>
     hold: document.querySelector('#board [data-count="hold"]').textContent,
     pending: document.querySelector('#board [data-count="pending"]')?.textContent ?? null,
   }));
-
-async function reload(page) {
-  await page.reload();
-  await page.waitForSelector('body[data-ready="1"]');
-  await page.waitForTimeout(2200);
-}
-
-async function settle(page, problems, context) {
-  await page.waitForTimeout(300);
-  assert.equal(await overflow(page), 0, "page scrolls sideways");
-  assert.deepEqual(problems, []);
-  await context.close();
-}
 
 for (const name of Object.keys(VIEWPORTS)) {
   describe(name, () => {
@@ -142,7 +82,12 @@ for (const name of Object.keys(VIEWPORTS)) {
       assert.doesNotMatch(await drawer.locator(".trace svg").first().innerHTML(), />\d+s</);
       await drawer.locator('[data-copy="fix"]').click();
       await drawer.locator('[data-copy="fix"][data-done="1"]').waitFor();
-      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), GUARDED);
+      const copied = await page.evaluate(() => navigator.clipboard.readText());
+      assert.equal(copied, GUARDED);
+      assert.equal(await drawer.locator("pre.guarded").innerText(), GUARDED.trimEnd(), "the transaction shown is not the one copied");
+      assert.match(copied, /^BEGIN;\nSELECT pg_try_advisory_xact_lock\(7707, \$1\);\n-- [^\n]*false[^\n]*ROLLBACK[^\n]*\nSELECT ck_ts, ck_id\n/, "the lease must be its own first statement, with the false branch named");
+      assert.equal(copied.match(/advisory/g).length, 1);
+      assert.match(contract, /recorded run[\s\S]*verification #41/i);
       await drawer.locator('[data-copy="raw"]').click();
       await drawer.locator('[data-copy="raw"][data-done="1"]').waitFor();
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), fix.candidate_sql.trim() + "\n");
@@ -511,6 +456,10 @@ for (const name of Object.keys(VIEWPORTS)) {
       assert.match(await panels.nth(0).innerText(), /failing decision[\s\S]*HOLD[\s\S]*Failed the YugabyteDB rerun[\s\S]*300\s*of 600 sends duplicated/i);
       assert.match(await panels.nth(1).innerText(), /lesson, recalled[\s\S]*Recall No\. 001[\s\S]*several relays may drain the same tenant[\s\S]*f6eec264 · read by the spared agent/i);
       assert.match(await panels.nth(2).innerText(), /tested fix[\s\S]*APPROVED[\s\S]*Passed the YugabyteDB rerun[\s\S]*0\s*duplicates of 600 sends/i);
+      const stored = async (id) => (await (await fetch(`${BASE}/api/decisions/${id}`)).json()).candidate_sql.replace(/\s+$/, "");
+      assert.equal(await panels.nth(0).locator("pre").innerText(), await stored("meko_t2_1"), "failing SQL is not the stored row");
+      assert.equal(await panels.nth(2).locator("pre").innerText(), await stored("d3_postorig_claude"), "fix SQL is not the stored row");
+      assert.match(await panels.nth(2).locator(".fine").innerText(), /recorded run, verification #41[\s\S]*ROLLBACK on false/i);
       const outs = await drawer.locator(".outs li").allInnerTexts();
       assert.equal(outs.length, 3);
       assert.match(outs[1], /Passed the YugabyteDB rerun\s*5\s*The SQL was rerun and passed/i);
@@ -625,6 +574,17 @@ for (const name of Object.keys(FOLDS)) {
       assert.match(await page.locator("#drawer .cmp > .cp").nth(2).innerText(), /on AUDIT-94/);
       assert.equal(await page.evaluate(() => { const s = document.querySelector("#drawer .cscroll"); return s.scrollWidth - s.clientWidth; }), 0);
       await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.body.dataset.open === "0");
+      await page.evaluate(() => scrollTo(0, 0));
+      await page.locator("#more").click();
+      await page.locator("#opts").waitFor();
+      const menuMotion = await page.evaluate(() => {
+        const cs = getComputedStyle(document.querySelector("#opts"));
+        return { open: document.querySelector("#opts").matches(":popover-open"), duration: Math.max(...cs.transitionDuration.split(",").map(parseFloat)), opacity: cs.opacity };
+      });
+      assert.deepEqual(menuMotion, { open: true, duration: 0, opacity: "1" }, "the open menu still animates under reduced motion");
+      await page.keyboard.press("Escape");
+      await page.locator("#opts").waitFor({ state: "hidden" });
       await page.locator('[data-act="replay"]').click();
       await page.waitForFunction(() => document.body.dataset.phase === "recalled");
       await counted(page);
@@ -636,5 +596,84 @@ for (const name of Object.keys(FOLDS)) {
       await page.locator(".tag.arrive").first().waitFor({ timeout: 8000 });
       await settle(page, problems, context);
     });
+
+    test("a held tag announces the verdict it shows, and the receipts link in Recall record is a full tap target", async () => {
+      const { page, context, problems } = await open(name, "/?state=pre");
+      const tag = page.locator("#board .tag.flip").first();
+      assert.match(await tag.locator(".face.ok .state").innerText(), /approved/i);
+      assert.equal(await tag.getAttribute("aria-label"), "MAIL-77, Claude Code, approved: open trace");
+      await page.locator('[data-act="issue"]').click();
+      await page.waitForFunction(() => document.body.dataset.phase === "recalled");
+      assert.equal(await tag.getAttribute("aria-label"), "MAIL-77, Claude Code, on hold: open trace");
+      await counted(page);
+      await menu(page, "reset");
+      assert.equal(await tag.getAttribute("aria-label"), "MAIL-77, Claude Code, approved: open trace");
+      await page.locator(".rec > summary").click();
+      const link = await page.locator(".rec .note a").boundingBox();
+      assert.ok(link.height >= 44 && link.width >= 44, `See the receipts is ${Math.round(link.width)}×${Math.round(link.height)}`);
+      await settle(page, problems, context);
+    });
   });
 }
+
+describe("tag faces and receipt scrollers", () => {
+  for (const width of [390, 1280, 1440]) {
+    test(`PAGE-9's passing AUDIT-94 tags keep every line inside the tag face at ${width} px`, async () => {
+      const { page, context, problems } = await open("desktop 1440", "/?recall=PAGE-9&state=beat2", { viewport: { width, height: 844 }, deviceScaleFactor: 1 });
+      await page.locator(".tag.arrive").nth(1).waitFor({ timeout: 8000 });
+      await page.waitForTimeout(700);
+      const faces = await page.evaluate(() =>
+        [...document.querySelectorAll("#board .tag.arrive .face.ok")].map((face) => {
+          const f = face.getBoundingClientRect();
+          const foot = face.querySelector(".okfoot");
+          return { foot: foot.textContent.trim(), spill: Math.max(...[...face.children].map((c) => c.getBoundingClientRect().bottom)) - f.bottom, footSpill: foot.getBoundingClientRect().bottom - f.bottom };
+        }),
+      );
+      assert.equal(faces.length, 2);
+      for (const f of faces) {
+        assert.equal(f.foot, "Passed the same rerun on YugabyteDB.");
+        assert.ok(f.footSpill <= 0.5 && f.spill <= 0.5, `at ${width} px the tag clips its content by ${f.spill.toFixed(2)} px (result line by ${f.footSpill.toFixed(2)} px)`);
+      }
+      const clipped = await page.evaluate(() =>
+        [...document.querySelectorAll("#board .tag .face")].flatMap((face) => {
+          const edge = face.getBoundingClientRect().bottom;
+          let bottom = Math.max(-Infinity, ...[...face.querySelectorAll("svg")].map((svg) => svg.getBoundingClientRect().bottom));
+          const walker = document.createTreeWalker(face, NodeFilter.SHOW_TEXT);
+          for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+            if (!n.textContent.trim()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            for (const rect of range.getClientRects()) bottom = Math.max(bottom, rect.bottom);
+          }
+          return bottom - edge > 0.5 ? [`${face.closest(".tag").dataset.card} ${face.className} +${(bottom - edge).toFixed(1)}px`] : [];
+        }),
+      );
+      assert.deepEqual(clipped, [], `tag faces clip text or charts at ${width} px`);
+      await settle(page, problems, context);
+    });
+  }
+
+  test("no receipt scrolls sideways inside its own scroller at 390×844", async () => {
+    const wide = [];
+    for (const key of ["HOOK-58", "PAGE-9"]) {
+      const { page, context, problems } = await open("phone 390×844", `/?recall=${key}&state=beat2`);
+      await page.locator(".tag.arrive").nth(1).waitFor({ timeout: 8000 });
+      const ids = await page.evaluate(() => [...new Set([...document.querySelectorAll("#board [data-card]")].map((el) => el.dataset.card))]);
+      for (const id of ids) {
+        await page.evaluate((x) => document.querySelector(`#board [data-card="${x}"]`).click(), id);
+        await page.waitForFunction((x) => document.body.dataset.open === "1" && location.search.includes(encodeURIComponent(x)), id);
+        const over = await page.evaluate(() => {
+          const d = document.querySelector("#drawer");
+          const sc = d.querySelector(".dscroll");
+          return Math.max(sc.scrollWidth - sc.clientWidth, d.scrollWidth - d.clientWidth);
+        });
+        if (over > 0) wide.push(`${id} +${over}px`);
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => document.body.dataset.open === "0");
+      }
+      assert.equal(ids.length, key === "HOOK-58" ? 28 : 10);
+      await settle(page, problems, context);
+    }
+    assert.deepEqual(wide, []);
+  });
+});
