@@ -1,12 +1,12 @@
 import { esc, num, plural, prLink, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
-import { answerNote, bestLineage, firstHold, guardedClaim, hashChain, lessonRead, receiptFor, recallName, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
+import { OUTCOME, answerNote, bestLineage, comparisonOf, firstHold, guardedClaim, hashChain, lessonRead, receiptFor, recallName, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
 import { collisionLegend, collisionSVG, scanSVG } from "./viz.js";
 import { ICON } from "./board.js";
 
 const when = (iso) => (iso ? `<time datetime="${esc(iso)}"><b>${utcDay(iso)}</b>${utcClock(iso, true)} UTC</time>` : `<time><b>Before</b>the decision</time>`);
 const step = (iso, cls, h, body) => ({ iso, html: (k) => `<li>${when(iso)}<span class="num ${cls}">${k}</span><h3>${h}</h3>${body}</li>` });
 
-function markSql(sql, { bad = [], baseline = null } = {}) {
+export function markSql(sql, { bad = [], baseline = null } = {}) {
   const base = new Set((baseline || "").split("\n").map((l) => l.trim()).filter(Boolean));
   return String(sql || "")
     .replace(/\s+$/, "")
@@ -21,7 +21,7 @@ function markSql(sql, { bad = [], baseline = null } = {}) {
     .join("\n");
 }
 
-function badPatterns(sql) {
+export function badPatterns(sql) {
   const out = [];
   if (/FOR UPDATE/i.test(sql) && !/advisory/i.test(sql)) out.push(/FOR UPDATE/i);
   if (/\(\s*occurred_at\s*,\s*event_id\s*\)\s*</i.test(sql)) out.push(/\(\s*occurred_at\s*,\s*event_id\s*\)\s*</i);
@@ -56,6 +56,10 @@ function measured(v, { big = true } = {}) {
   }
   return { kind: null, trace: "", nums: "" };
 }
+
+const OUTCOME_ICON = { fail: ICON.cross, pass: ICON.check, not_applicable: ICON.dash };
+
+export const outcomeMark = (outcome, extra = "") => (OUTCOME[outcome] ? `<span class="outcome ${outcome}">${OUTCOME_ICON[outcome]}${OUTCOME[outcome]}${extra}</span>` : "");
 
 const LEGACY_USAGE = { "submitted SQL does not use the lesson's advice": "submitted SQL does not depend on the recalled premise" };
 const usageText = (r) => LEGACY_USAGE[r.usage_reason] || r.usage_reason;
@@ -197,7 +201,7 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
     measureStep = step(receipt?.rerun_at, atSubmit ? "y" : "g", `The rerun · ${recallName(sweptBy)}`, `
       <p>${esc(receipt ? usageText(receipt) : "No usage recorded.")}</p>
       <dl class="kv"><dt>Relied on premise</dt><dd><span class="chip ${receipt?.relied ? "y" : "g"}">${receipt?.relied ? "yes" : "no"}</span></dd>
-      <dt>Database test</dt><dd>${receipt?.outcome === "not_applicable" ? "not applicable: " : ""}${esc(receipt?.summary || "—")}</dd></dl>`);
+      <dt>Database test</dt><dd>${receipt?.outcome === "not_applicable" ? "no applicable test, nothing was rerun: " : ""}${esc(receipt?.summary || "—")}</dd></dl>`);
   }
 
   let lastStep;
@@ -207,7 +211,7 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
     const guarded = guardedClaim(fix.detail.candidate_sql);
     const raw = `<pre>${markSql(fix.detail.candidate_sql, { baseline: detail.candidate_sql })}</pre>`;
     lastStep = step(fix.verification.ran_at, "g", "The tested fix", `
-      <p>${toolName(fix.card.tool)} wrote this after the recall, on ${esc(fix.card.ticket)} (${utc(fix.card.decided_at)}). The same rerun passed it.</p>
+      <p>${toolName(fix.card.tool)} wrote this after the recall, on ${esc(fix.card.ticket)} (${utc(fix.card.decided_at)}). ${receipt?.outcome === "fail" ? "The same rerun passed it." : "Its YugabyteDB rerun passed."}</p>
       ${guarded
         ? `<h4 class="sqlh">Guarded transaction · what Copy gives you</h4><pre class="guarded">${markSql(guarded, { baseline: fix.detail.candidate_sql })}</pre>
       <p class="s">Every statement checks the lease. A busy lease returns no checkpoint row and claims nothing: <code>COMMIT</code> and move to the next tenant, never wait. Bind the checkpoint row as <code>$2, $3</code> and, after sending, the last sent <code>(enqueued_at, msg_id)</code> as <code>$4, $5</code>. <code>COMMIT</code> releases the lease.</p>
@@ -239,15 +243,19 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
   const earlierHold = firstBy && firstBy.recall_id !== sweptBy.recall_id ? ` · first held ${utc(first.rerun_at, { seconds: true })} by ${recallName(firstBy)}${preview ? ", usage test only" : ""}` : "";
   const holdLine = preview ? earlierHold : earlierHold || (flipped && receipt ? ` · held ${utc(receipt.rerun_at, { seconds: true })} by ${recallName(sweptBy)}` : "");
   const plain = `<p class="plain"><b>Plain English:</b> ${plainLine(card, detail, ctx, v, receipt, { hold, atSubmit })}</p>`;
+  const cmp = flipped && comparisonOf(ctx, card.ticket);
+  const compare = cmp ? `<a class="cmplink" href="#hold=${encodeURIComponent(card.ticket)}" data-hold="${esc(card.ticket)}">${esc(card.ticket)}: fail → lesson → fix, side by side${ICON.arrow}</a>` : "";
+  const mark = preview ? "" : outcomeMark(receipt?.outcome, atSubmit ? " · held at submission" : "");
   const lead = preview
     ? `<p class="onesent">As submitted, ${tool} built on <b>“${esc(ctx.lesson.premise)}”</b> and passed the approval check onto the release board.</p>
       <p class="ahead">What happened when recalled →</p>${plain}`
-    : `${plain}<p class="onesent">${sentence}</p>`;
+    : `${plain}<p class="onesent">${sentence}</p>${compare}`;
   return `<div class="dhead ${headCls}${flag ? " flagged" : ""}">${flag}<button class="close" data-close aria-label="Close trace"><svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12"/></svg></button>
       ${preview ? `<div class="phase">Before recall ${recallNo(ctx.recall.recall_id)} · ${esc(L)} v${ctx.recall.version}</div>` : ""}
       <div class="state">${shownHold ? "Hold" : "Approved"}</div>
       <div class="tk">${esc(card.ticket)} · ${esc(L)}</div>
       <div class="who"><b>${tool}</b> · decided ${utc(card.decided_at)}${holdLine}${prA ? ` · ${prA}` : ""}</div>
+      ${mark}
     </div>
     <div class="dscroll">
       ${lead}

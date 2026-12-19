@@ -68,3 +68,60 @@ export function scanSVG(s, { big = false } = {}) {
   out += `<rect x="0" y="${barH + gap}" width="${w}" height="${barH}" fill="${GREEN}"/>`;
   return `${out}</svg>`;
 }
+
+const CELL = { w: 14, h: 19, gap: 3, group: 9, top: 13 };
+
+function cell(kind, x, y, { i = 0, fix = false } = {}) {
+  const { w, h } = CELL;
+  const body = `M${x + 3},${y}h${w - 6}l3,3v${h - 3}h${-w}v${-(h - 3)}z`;
+  let s = `<path class="c ${kind}${fix ? " fix" : ""}"${kind === "hold" ? ` style="--i:${i}"` : ""} d="${body}"/>`;
+  if (kind === "late") s += `<path class="cap" d="M${x + 3},${y}h${w - 6}l3,3v3h${-w}v-3z"/>`;
+  if (kind === "pass") s += `<path class="tick" d="M${x + 3.6},${y + 11.2}l2.6,2.6l4.4,-5.2"/>`;
+  if (kind === "na") s += `<path class="dash" d="M${x + 4},${y + 11}h6"/>`;
+  if (kind === "submit") s += `<path class="bang" d="M${x + 7},${y + 7}v5M${x + 7},${y + 14.4}v.6"/>`;
+  return s;
+}
+
+export function ledgerKey(kind) {
+  return `<svg class="lg key" viewBox="-1 -1 ${CELL.w + 2} ${CELL.h + 2}" aria-hidden="true">${cell(kind, 0, 0)}</svg>`;
+}
+
+export function ledgerSVG(groups, { fixId = null, label = "" } = {}) {
+  const { w, h, gap, group, top } = CELL;
+  let x = 0;
+  let out = "";
+  let from = null;
+  let to = null;
+  for (const g of groups) {
+    g.rows.forEach((r, i) => {
+      const fix = r.decision_id === fixId;
+      out += cell(g.kind, x, top, { i, fix });
+      if (g.kind === "hold" && from == null) from = x + w / 2;
+      if (fix) to = x + w / 2;
+      x += w + gap;
+    });
+    x += group - gap;
+  }
+  const W = Math.max(x - group, w);
+  const arc = from != null && to != null ? `<path class="arc" pathLength="1" d="M${from},${top - 2}C${from},1.5 ${to},1.5 ${to},${top - 2}"/><circle class="arcdot" cx="${from}" cy="${top - 2}" r="1.7"/><circle class="arcdot" cx="${to}" cy="${top - 2}" r="1.7"/>` : "";
+  return `<svg class="lg" width="${W + 2}" height="${top + h + 1}" viewBox="-1 0 ${W + 2} ${top + h + 1}" role="img" aria-label="${label}.${arc ? " A line links the first hold to the tested fix." : ""}">${arc}${out}</svg>`;
+}
+
+export function versionTrackSVG(versions, { failed, fixed }) {
+  const W = 320;
+  const pad = 14;
+  const y = 30;
+  const xs = versions.map((_, i) => (versions.length === 1 ? W / 2 : pad + (i * (W - pad * 2)) / (versions.length - 1)));
+  const anchor = (i) => (i === 0 ? "start" : i === versions.length - 1 ? "end" : "middle");
+  const edge = (i) => (i === 0 ? xs[i] - 6 : i === versions.length - 1 ? xs[i] + 6 : xs[i]);
+  let s = `<svg class="vt" viewBox="0 0 ${W} 92" role="img" aria-label="One memory id, ${versions.length} versions: ${versions.map((v) => `v${v.version} ${v.hash}`).join(", ")}. The failed decision read v${failed}; the spared agent read v${fixed}.">`;
+  s += `<line class="vl" x1="${xs[0]}" x2="${xs.at(-1)}" y1="${y}" y2="${y}"/>`;
+  versions.forEach((v, i) => {
+    if (i) s += `<text class="vr" x="${(xs[i - 1] + xs[i]) / 2}" y="${y + 13}" text-anchor="middle">${v.recall}</text>`;
+    if (v.version === failed) s += `<path class="vd bad" d="M${xs[i]},${y}V78"/><text class="vw bad" x="${edge(i)}" y="89" text-anchor="${anchor(i)}">the failed decision read v${v.version}</text>`;
+    if (v.version === fixed) s += `<path class="vd good" d="M${xs[i]},${y}V62"/><text class="vw good" x="${edge(i)}" y="73" text-anchor="${anchor(i)}">the spared agent read v${v.version}</text>`;
+    s += `<circle class="vn${v.current ? " now" : ""}${v.version === failed ? " bad" : ""}${v.version === fixed ? " good" : ""}" cx="${xs[i]}" cy="${y}" r="5"/>`;
+    s += `<text class="vh" x="${edge(i)}" y="14" text-anchor="${anchor(i)}"><tspan class="vv">v${v.version}</tspan> ${v.hash}</text>`;
+  });
+  return `${s}</svg>`;
+}

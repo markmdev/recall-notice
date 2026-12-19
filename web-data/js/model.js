@@ -146,6 +146,47 @@ export function tallyOf(part, arrived) {
   return { ...t, total: t.hold + t.pending + t.kept + t.submit };
 }
 
+export const OUTCOME = {
+  fail: "Failed the YugabyteDB rerun",
+  pass: "Passed the YugabyteDB rerun",
+  not_applicable: "No applicable test",
+};
+
+export function versionOfHash(chain, hash) {
+  const i = hashChain(chain).indexOf(hash);
+  return i < 0 ? null : chain[0].version - 1 + i;
+}
+
+const LEDGER_ORDER = ["hold", "late", "pending", "pass", "na", "submit"];
+
+export function ledgerOf(ctx, rows, arrived) {
+  const waiting = new Set(arrived ? [] : ctx.part.arrivals.map((r) => r.decision_id));
+  const fixId = ctx.fix?.card.decision_id;
+  const kind = (r) => {
+    if (waiting.has(r.decision_id)) return "pending";
+    if (r.old_verdict === "approve" && r.new_verdict === "hold") return r.card.after_recall ? "late" : "hold";
+    if (r.new_verdict !== "approve") return "submit";
+    return r.outcome === "pass" ? "pass" : "na";
+  };
+  const sort = byTime((r) => r.card.decided_at);
+  return LEDGER_ORDER.map((k) => ({ kind: k, rows: rows.filter((r) => kind(r) === k).sort((a, b) => (b.decision_id === fixId) - (a.decision_id === fixId) || sort(a, b)) })).filter((g) => g.rows.length);
+}
+
+export function comparisonOf(ctx, ticket) {
+  const { part, recall, details, fix } = ctx;
+  const failing = part.held.find((r) => r.card.ticket === ticket);
+  if (!failing || !fix) return null;
+  const detail = details.get(failing.decision_id);
+  const tickets = [...new Set([ticket, fix.card.ticket])];
+  return {
+    ticket,
+    tickets,
+    failing: { row: failing, card: failing.card, detail, receipt: receiptFor(detail, recall.recall_id), verification: verificationFor(detail, recall.recall_id) },
+    spared: { ...fix, receipt: receiptFor(fix.detail, recall.recall_id) },
+    rows: part.rows.filter((r) => tickets.includes(r.card.ticket)),
+  };
+}
+
 export function outcomeSplit(rows) {
   const n = (o) => rows.filter((r) => r.outcome === o).length;
   return { fail: n("fail"), pass: n("pass"), na: n("not_applicable") };

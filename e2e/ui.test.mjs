@@ -11,6 +11,10 @@ const VIEWPORTS = {
   "desktop 1440": { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
   "iPhone 13": { ...devices["iPhone 13"], defaultBrowserType: undefined },
 };
+const FOLDS = {
+  "desktop 1440×900": { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
+  "phone 390×844": { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true },
+};
 
 let server;
 let browser;
@@ -25,8 +29,8 @@ after(async () => {
   await server?.stop();
 });
 
-async function open(name, path, { setup } = {}) {
-  const context = await browser.newContext({ ...VIEWPORTS[name], permissions: ["clipboard-read", "clipboard-write"] });
+async function open(name, path, { setup, ...extra } = {}) {
+  const context = await browser.newContext({ ...(VIEWPORTS[name] || FOLDS[name]), permissions: ["clipboard-read", "clipboard-write"], ...extra });
   const page = await context.newPage();
   if (setup) await setup(page);
   const problems = [];
@@ -44,6 +48,28 @@ const GUARDED = await readFile(new URL("../examples/mail-77-outbox.sql", import.
 const DECK = "When shared agent advice turns out wrong, Recall Notice reopens every approval built on it — and catches any agent that ignores the fix.";
 const counted = (page) => page.waitForFunction(() => !document.querySelector("#board .tally[data-counting]"));
 const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+const SIM = '#opts [data-act="simulate"]';
+
+async function menu(page, act) {
+  await page.evaluate(() => scrollTo(0, 0));
+  await page.locator("#more").click();
+  await page.locator(`#opts [data-act="${act}"]`).click();
+}
+
+const replayState = (page) =>
+  page.evaluate(() => ({
+    url: location.pathname + location.search + location.hash,
+    phase: document.body.dataset.phase,
+    arrivals: document.querySelectorAll("#board .tag.arrive").length,
+    hold: document.querySelector('#board [data-count="hold"]').textContent,
+    pending: document.querySelector('#board [data-count="pending"]')?.textContent ?? null,
+  }));
+
+async function reload(page) {
+  await page.reload();
+  await page.waitForSelector('body[data-ready="1"]');
+  await page.waitForTimeout(2200);
+}
 
 async function settle(page, problems, context) {
   await page.waitForTimeout(300);
@@ -83,15 +109,15 @@ for (const name of Object.keys(VIEWPORTS)) {
     test("Reset and Replay walk pre → recalled → agent arrives", async () => {
       const { page, context, problems } = await open(name, "/");
       await page.locator(".tag.arrive").first().waitFor();
-      await page.locator('[data-act="reset"]').click();
+      await menu(page, "reset");
       assert.equal(await phase(page), "pre");
       assert.equal(await page.locator(".tag.arrive").count(), 0);
       await page.locator('[data-act="replay"]').click();
       assert.equal(await phase(page), "pre");
       await page.waitForFunction(() => document.body.dataset.phase === "recalled");
       await page.locator(".tag.arrive").first().waitFor({ timeout: 8000 });
-      assert.equal(await page.locator('[data-act="simulate"]').getAttribute("aria-pressed"), "true");
-      await page.locator('[data-act="simulate"]').click();
+      assert.equal(await page.locator(SIM).getAttribute("aria-pressed"), "true");
+      await menu(page, "simulate");
       await page.waitForFunction(() => !document.querySelector(".tag.arrive"));
       await settle(page, problems, context);
     });
@@ -157,14 +183,14 @@ for (const name of Object.keys(VIEWPORTS)) {
         await page.waitForFunction(() => document.body.dataset.phase === "recalled");
         await counted(page);
         assert.deepEqual(await read(), pre, `${key} recalled before Simulate`);
-        assert.match(await sum(), new RegExp(`= ${pre[4]} decisions`));
+        assert.match(await sum(), new RegExp(`= ${pre[4]} decisions`, "i"));
         assert.ok(await page.locator("#board .tally").isVisible());
-        await page.locator('[data-act="simulate"]').click();
+        await menu(page, "simulate");
         await page.locator(".tag.arrive").first().waitFor();
         await page.waitForFunction(() => !document.querySelector('#board [data-count="pending"]'));
         assert.deepEqual(await read(), post, `${key} after Simulate`);
-        assert.match(await sum(), new RegExp(`= ${post[4]} decisions`));
-        await page.locator('[data-act="reset"]').click();
+        assert.match(await sum(), new RegExp(`= ${post[4]} decisions`, "i"));
+        await menu(page, "reset");
         assert.deepEqual(await read(), pre, `${key} after Reset`);
         await settle(page, problems, context);
       }
@@ -191,7 +217,7 @@ for (const name of Object.keys(VIEWPORTS)) {
       const held = await openTrace("d3_postorig2_claude");
       assert.match(held, /after No\. 001 · HOOK-58 v2 and before No\. 002 · HOOK-58 v3/);
       assert.match(await page.locator(".minicap").innerText(), /held at submission, after No\. 001 \(v2\) and before No\. 002 \(v3\)/i);
-      await page.locator('[data-act="simulate"]').click();
+      await menu(page, "simulate");
       await page.locator('.tag.arrive[data-card="d3_postorig_codex"]').waitFor();
       assert.match(await page.locator('.tag.arrive[data-card="d3_postorig_codex"]').innerText(), /After No\. 001 · v2/i);
       const late = await openTrace("d3_postorig_codex");
@@ -215,17 +241,17 @@ for (const name of Object.keys(VIEWPORTS)) {
             await route.fulfill({ response: res });
           }),
       });
-      await page.locator('[data-act="simulate"]').click();
+      await menu(page, "simulate");
       await page.waitForFunction(() => document.body.dataset.phase === "recalled");
       await page.waitForFunction(() => document.querySelector('[data-act="simulate"]').disabled);
-      await page.locator('[data-act="reset"]').click({ force: true });
+      await menu(page, "reset");
       release();
       await page.waitForTimeout(800);
       assert.ok(seen > 0);
       assert.equal(await phase(page), "pre");
       assert.equal(await page.locator(".tag.arrive").count(), 0);
-      assert.equal(await page.locator('[data-act="simulate"]').getAttribute("aria-pressed"), "false");
-      assert.equal(await page.locator('[data-act="simulate"]').isDisabled(), false);
+      assert.equal(await page.locator(SIM).getAttribute("aria-pressed"), "false");
+      assert.equal(await page.locator(SIM).isDisabled(), false);
       assert.equal(await page.locator('#board [data-count="pending"]').textContent(), "2");
       await settle(page, problems, context);
     });
@@ -242,7 +268,7 @@ for (const name of Object.keys(VIEWPORTS)) {
             await route.fulfill({ response: res });
           }),
       });
-      await page.locator('[data-act="simulate"]').click();
+      await menu(page, "simulate");
       await page.waitForFunction(() => document.querySelector('[data-act="simulate"]').disabled);
       await page.locator("[data-recall]").filter({ hasText: "PAGE-9" }).click();
       await page.locator(".notice .post h1").filter({ hasText: "PAGE-9" }).waitFor();
@@ -263,18 +289,20 @@ for (const name of Object.keys(VIEWPORTS)) {
       assert.ok(d.y >= bar.y + bar.height - 1 && d.y + d.height <= c.y + 1, "deck sits between the top bar and the controls");
       assert.doesNotMatch(await page.locator(".kicker").innerText(), /fixes what was already approved|reopens every approval/);
       const vh = page.viewportSize().height;
-      const tally = await page.locator("#board .tally").boundingBox();
-      assert.ok(tally.y + tally.height <= vh, `tally ends at ${tally.y + tally.height}, below the ${vh}px fold`);
+      const sum = await page.locator("#board [data-sum]").boundingBox();
+      assert.ok(sum.y + sum.height <= vh, `ledger legend ends at ${sum.y + sum.height}, below the ${vh}px fold`);
       const tag = await page.locator(".tag.flip").first().boundingBox();
-      assert.ok(tag.y < (name === "iPhone 13" ? 1000 : 900), `first hold tag starts at ${tag.y}`);
+      assert.ok(tag.y < vh, `first hold tag starts at ${tag.y}, below the ${vh}px fold`);
       await settle(page, problems, context);
     });
 
     test("Reset shows the board before No. 002 and a green tag opens an approved receipt with a look ahead", async () => {
       const { page, context, problems } = await open(name, "/?state=pre");
       assert.equal((await page.locator("#board > .rowhead h2").innerText()).trim().toUpperCase(), "BEFORE RECALL NO. 002 · HOOK-58");
-      assert.match(await page.locator(".notice .hist").innerText(), /No\. 001 \(v2, 12:23 UTC\) first held 4 decisions on the usage test alone/);
-      assert.match(await page.locator(".notice .pre .sub").innerText(), /24 agent decisions had read it by 13:00 UTC; 4 more, decided after the recall, join its sweep/);
+      assert.equal(await page.locator(".rec .hist").isVisible(), false);
+      await page.locator(".rec > summary").click();
+      assert.match(await page.locator(".rec .hist").innerText(), /No\. 001 \(v2, 12:23 UTC\) first held 4 decisions on the usage test alone/);
+      assert.match(await page.locator(".notice .readby").innerText(), /24 agent decisions had read it by 13:00 UTC; 4 more, decided after the recall, join its sweep/);
       assert.equal(await page.locator(".mtag.later").count(), 4);
       const tag = page.locator(".tag.flip").first();
       assert.match(await tag.locator(".face.ok .state").innerText(), /approved/i);
@@ -291,19 +319,23 @@ for (const name of Object.keys(VIEWPORTS)) {
 
     test("Simulate names what it will do and the rail copy follows the arrivals", async () => {
       const { page, context, problems } = await open(name, "/?state=pre");
-      const sim = page.locator('[data-act="simulate"]');
+      const sim = page.locator(SIM);
+      assert.equal(await sim.isVisible(), false);
+      await page.locator("#more").click();
       assert.match(await sim.innerText(), /simulate post-recall codex/i);
       const waits = page.locator("#board > .rowhead .arr-wait");
       const arrived = page.locator("#board > .rowhead .arr-in");
       await sim.click();
+      await sim.waitFor({ state: "hidden" });
       await page.locator(".tag.arrive").first().waitFor();
       await page.waitForFunction(() => !document.querySelector('[data-act="simulate"]').disabled);
+      await page.locator("#more").click();
       assert.match(await sim.innerText(), /hide post-recall runs/i);
       assert.equal(await waits.isVisible(), false);
-      assert.match(await arrived.innerText(), /Both post-recall runs are shown on the rail below/);
+      assert.match(await arrived.textContent(), /Both post-recall runs are shown on the rail below/);
       await sim.click();
       await page.waitForFunction(() => !document.querySelector(".tag.arrive"));
-      assert.match(await sim.innerText(), /simulate post-recall codex/i);
+      assert.match(await sim.textContent(), /simulate post-recall codex/i);
       assert.equal(await arrived.isVisible(), false);
       await settle(page, problems, context);
     });
@@ -350,7 +382,7 @@ for (const name of Object.keys(VIEWPORTS)) {
 
     test("arrival and held-at-submission drawers neither scroll sideways nor tuck the flag under the close button", async () => {
       const { page, context, problems } = await open(name, "/?state=recalled");
-      await page.locator('[data-act="simulate"]').click();
+      await page.locator('[data-act="arrive"]').first().click();
       await page.locator('.tag.arrive[data-card="d3_postorig_codex"]').waitFor();
       for (const id of ["d3_postorig_codex", "d3_postorig2_claude"]) {
         await page.evaluate((x) => document.querySelector(`[data-card="${x}"]`).click(), id);
@@ -392,8 +424,9 @@ for (const name of Object.keys(VIEWPORTS)) {
         },
       });
       assert.match(await page.locator("#mode").innerText(), /Live AMP \+ Meko/);
-      assert.match(await page.locator(".dlabel").innerText(), /live/i);
-      assert.match(await page.locator('[data-act="simulate"]').innerText(), /run live/i);
+      assert.match(await page.locator(".dlabel").textContent(), /live/i);
+      assert.match(await page.locator(SIM).textContent(), /run live/i);
+      assert.equal(await page.locator('[data-act="arrive"]').count(), 0);
       await page.waitForTimeout(5000);
       await page.locator("[data-recall]").filter({ hasText: "PAGE-9" }).click();
       await page.locator(".notice .post h1").filter({ hasText: "PAGE-9" }).waitFor();
@@ -410,11 +443,198 @@ for (const name of Object.keys(VIEWPORTS)) {
       assert.equal(await page.locator(".tag.arrive").count(), 0);
       await page.goto(`${BASE}/`);
       await page.waitForSelector('body[data-ready="1"]');
-      await page.locator('[data-act="simulate"]').click();
+      await menu(page, "simulate");
       await page.waitForTimeout(500);
       assert.equal(posts.filter((x) => x.startsWith("simulate")).length, 1);
       problems.length = 0;
       await context.close();
+    });
+
+    test("replay state survives a receipt, the results page and a reload", async () => {
+      const { page, context, problems } = await open(name, "/");
+      await page.locator(".tag.arrive").first().waitFor();
+      const first = page.locator(".tag.flip").first();
+      const visit = async () => {
+        await first.click();
+        await page.waitForFunction(() => document.body.dataset.open === "1");
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => document.body.dataset.open === "0");
+      };
+
+      await menu(page, "simulate");
+      await page.waitForFunction(() => !document.querySelector(".tag.arrive"));
+      const recalled = await replayState(page);
+      assert.deepEqual(recalled, { url: "/?state=recalled", phase: "recalled", arrivals: 0, hold: "4", pending: "2" });
+      await visit();
+      assert.deepEqual(await replayState(page), recalled);
+      await first.click();
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      await reload(page);
+      assert.equal(await page.evaluate(() => document.body.dataset.open), "1");
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await replayState(page), recalled, "a reload on an open receipt brought the post-recall runs back");
+
+      await menu(page, "reset");
+      const pre = await replayState(page);
+      assert.deepEqual(pre, { url: "/?state=pre", phase: "pre", arrivals: 0, hold: "4", pending: "2" });
+      await visit();
+      assert.deepEqual(await replayState(page), pre);
+      await page.locator('.views a[href="/results"]').click();
+      await page.locator("#results .sec").first().waitFor();
+      await page.locator('.views a[href="/"]').click();
+      await page.locator(".tag.flip").first().waitFor();
+      assert.deepEqual(await replayState(page), pre, "returning from Results lost the replay state");
+      await reload(page);
+      assert.deepEqual(await replayState(page), pre, "a reload after Results reset the replay");
+
+      await page.locator('[data-act="issue"]').click();
+      await page.waitForFunction(() => document.body.dataset.phase === "recalled");
+      await counted(page);
+      await page.locator('[data-act="arrive"]').first().click();
+      await page.locator(".tag.arrive").first().waitFor();
+      await page.waitForFunction(() => !document.querySelector('#board [data-count="pending"]'));
+      const arrived = await replayState(page);
+      assert.deepEqual(arrived, { url: "/", phase: "recalled", arrivals: 2, hold: "6", pending: null });
+      await visit();
+      assert.deepEqual(await replayState(page), arrived);
+      await settle(page, problems, context);
+    });
+
+    test("#hold=MAIL-77 opens one comparison: failing decision, recalled lesson, tested fix", async () => {
+      const { page, context, problems } = await open(name, "/#hold=MAIL-77");
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      const drawer = page.locator("#drawer");
+      assert.equal(await drawer.getAttribute("data-kind"), "compare");
+      assert.equal(await page.evaluate(() => location.hash), "#hold=MAIL-77");
+      const panels = drawer.locator(".cmp > .cp");
+      assert.equal(await panels.count(), 3);
+      assert.match(await panels.nth(0).innerText(), /failing decision[\s\S]*HOLD[\s\S]*Failed the YugabyteDB rerun[\s\S]*300\s*of 600 sends duplicated/i);
+      assert.match(await panels.nth(1).innerText(), /lesson, recalled[\s\S]*Recall No\. 001[\s\S]*several relays may drain the same tenant[\s\S]*f6eec264 · read by the spared agent/i);
+      assert.match(await panels.nth(2).innerText(), /tested fix[\s\S]*APPROVED[\s\S]*Passed the YugabyteDB rerun[\s\S]*0\s*duplicates of 600 sends/i);
+      const outs = await drawer.locator(".outs li").allInnerTexts();
+      assert.equal(outs.length, 3);
+      assert.match(outs[1], /Passed the YugabyteDB rerun\s*5\s*The SQL was rerun and passed/i);
+      assert.match(outs[2], /No applicable test\s*1\s*Nothing was rerun, so this is not a pass/i);
+      assert.match(await drawer.locator(".srcs").innerText(), /Replayed from the recorded AMP ledger[\s\S]*Nothing on this page runs live/);
+      assert.match(await drawer.locator(".ck").innerText(), /recorded run 7 Dec 2026/i);
+      const fit = await drawer.evaluate((d) => ({ sw: d.scrollWidth, cw: d.clientWidth, inner: d.querySelector(".cscroll").scrollWidth - d.querySelector(".cscroll").clientWidth }));
+      assert.ok(fit.sw <= fit.cw && fit.inner <= 0, `comparison scrolls sideways: ${JSON.stringify(fit)}`);
+
+      await drawer.locator('[data-copy="link"]').click();
+      await drawer.locator('[data-copy="link"][data-done="1"]').waitFor();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), `${BASE}/#hold=MAIL-77`);
+      await drawer.locator('[data-copy="fix"]').click();
+      await drawer.locator('[data-copy="fix"][data-done="1"]').waitFor();
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), GUARDED);
+
+      await drawer.locator('[data-card="d3_postorig_claude"]').click();
+      await page.waitForFunction(() => document.querySelector("#drawer").dataset.kind === "receipt");
+      assert.match(page.url(), /open=d3_postorig_claude$/);
+      assert.match(await drawer.locator(".dhead .outcome").innerText(), /Passed the YugabyteDB rerun/i);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.body.dataset.open === "0");
+
+      await page.locator(".tag.arrive").first().waitFor();
+      await page.locator("a.fixstrip").click();
+      await page.waitForFunction(() => document.querySelector("#drawer").dataset.kind === "compare" && document.body.dataset.open === "1");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.body.dataset.open === "0");
+      assert.equal(page.url(), `${BASE}/`);
+      assert.equal(await page.locator(".tag.arrive").count(), 2);
+
+      await page.locator(".tag.flip").first().click();
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      assert.match(await drawer.locator(".dhead .outcome").innerText(), /Failed the YugabyteDB rerun/i);
+      await drawer.locator("a.cmplink").click();
+      await page.waitForFunction(() => document.querySelector("#drawer").dataset.kind === "compare");
+      assert.equal(await page.evaluate(() => location.hash), "#hold=MAIL-77");
+      await page.keyboard.press("Escape");
+      await settle(page, problems, context);
+    });
+
+    test("an untested decision's receipt says no applicable test, never a passed rerun", async () => {
+      const { page, context, problems } = await open(name, "/?state=beat2");
+      await page.locator(".tag.arrive").first().waitFor();
+      const drawer = page.locator("#drawer");
+      for (const [id, want, never] of [["meko_t1_1", /No applicable test/i, /Passed the YugabyteDB rerun/i], ["d3_postorig2_claude", /No applicable test · held at submission/i, /Passed the YugabyteDB rerun|The same rerun passed it/i], ["d3_pre_claude", /Passed the YugabyteDB rerun/i, /No applicable test/i]]) {
+        await page.evaluate((x) => document.querySelector(`[data-card="${x}"]`).click(), id);
+        await page.waitForFunction((x) => document.body.dataset.open === "1" && location.search.includes(x), id);
+        assert.match(await drawer.locator(".dhead .outcome").innerText(), want, id);
+        assert.doesNotMatch(await drawer.innerText(), never, id);
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => document.body.dataset.open === "0");
+      }
+      await settle(page, problems, context);
+    });
+  });
+}
+
+for (const name of Object.keys(FOLDS)) {
+  describe(name, () => {
+    test("Recorded, the change, the tally, Replay, the Meko evidence line and the first hold are all above the fold and tappable", async () => {
+      const { page, context, problems } = await open(name, "/");
+      await page.locator(".tag.arrive").first().waitFor();
+      await page.waitForTimeout(700);
+      const { width, height } = page.viewportSize();
+      const must = { recorded: "#mode", proposition: "#deck p", change: "#board .notice .post h1", premise: "#board .notice .post .sub", evidence: "#board .ev", tally: "#board .tally", ledger: "#board .tallybox svg.lg", legend: "#board [data-sum]", replay: '[data-act="replay"]', menu: "#more", hold: "#board .tag.flip" };
+      const boxes = {};
+      for (const [key, sel] of Object.entries(must)) {
+        const loc = page.locator(sel).first();
+        assert.ok(await loc.isVisible(), `${key} is not visible`);
+        const b = await loc.boundingBox();
+        boxes[key] = b;
+        assert.ok(b.y >= 0 && b.y + b.height <= height, `${key} spans ${Math.round(b.y)}–${Math.round(b.y + b.height)}, outside the ${height}px fold`);
+        assert.ok(b.x >= 0 && b.x + b.width <= width, `${key} runs off the side`);
+      }
+      assert.match(await page.locator("#mode").innerText(), /Recorded AMP \+ Meko run · 7 Dec 2026/);
+      assert.match(await page.locator("#board .ev").innerText(), /Meko memory[\s\S]*101b540d[\s\S]*f6eec264[\s\S]*f7dd5c4b/i);
+      assert.deepEqual(await page.evaluate(() => ["hold", "kept", "submit"].map((k) => document.querySelector(`#board [data-count="${k}"]`).textContent)), ["6", "21", "1"]);
+      assert.match(await page.locator("#board .tag.flip .face.hd").first().innerText(), /HOLD[\s\S]*MAIL-77[\s\S]*300\s*of 600 sends duplicated/i);
+      for (const act of ["reset", "simulate"]) assert.equal(await page.locator(`#opts [data-act="${act}"]`).isVisible(), false, `${act} is on the first screen`);
+
+      const small = await page.evaluate(() =>
+        [...document.querySelectorAll("button, summary, [data-nav], a.fixstrip")]
+          .map((el) => ({ el, r: el.getBoundingClientRect() }))
+          .filter(({ el, r }) => r.width && r.height && r.top < innerHeight && getComputedStyle(el).visibility !== "hidden")
+          .filter(({ r }) => r.width < 44 || r.height < 44)
+          .map(({ el, r }) => `${el.className || el.tagName} ${Math.round(r.width)}×${Math.round(r.height)}`),
+      );
+      assert.deepEqual(small, [], "tap targets under 44 px above the fold");
+
+      const hit = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest("[data-card]")?.dataset.card, { x: boxes.hold.x + boxes.hold.width / 2, y: boxes.hold.y + boxes.hold.height / 2 });
+      assert.equal(hit, await page.locator("#board .tag.flip").first().getAttribute("data-card"));
+      await page.locator("#board .tag.flip").first().click();
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => document.body.dataset.open === "0");
+
+      await page.locator("#more").click();
+      for (const act of ["reset", "simulate"]) {
+        const b = await page.locator(`#opts [data-act="${act}"]`).boundingBox();
+        assert.ok(b.height >= 44 && b.width >= 44 && b.x >= 0 && b.x + b.width <= width, `${act} menu item ${JSON.stringify(b)}`);
+      }
+      await page.keyboard.press("Escape");
+      await page.locator("#opts").waitFor({ state: "hidden" });
+      await settle(page, problems, context);
+    });
+
+    test("the comparison and the recalled board fit without sideways scroll, and reduced motion replays without animation", async () => {
+      const { page, context, problems } = await open(name, "/?recall=PAGE-9#hold=AUDIT-88", { reducedMotion: "reduce" });
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      assert.match(await page.locator("#drawer .chead h2").innerText(), /AUDIT-88/);
+      assert.match(await page.locator("#drawer .cmp > .cp").nth(2).innerText(), /on AUDIT-94/);
+      assert.equal(await page.evaluate(() => { const s = document.querySelector("#drawer .cscroll"); return s.scrollWidth - s.clientWidth; }), 0);
+      await page.keyboard.press("Escape");
+      await page.locator('[data-act="replay"]').click();
+      await page.waitForFunction(() => document.body.dataset.phase === "recalled");
+      await counted(page);
+      const motion = await page.evaluate(() => {
+        const dur = (sel) => Math.max(...getComputedStyle(document.querySelector(sel)).transitionDuration.split(",").map(parseFloat));
+        return { tin: dur("#board .tag.flip .tin"), cell: dur("#board .tallybox .lg .c.hold"), arc: dur("#board .tallybox .lg .arc"), strip: dur("#board .fixstrip"), hold: document.querySelector('#board [data-count="hold"]').textContent, counting: !!document.querySelector("#board .tally[data-counting]") };
+      });
+      assert.deepEqual(motion, { tin: 0, cell: 0, arc: 0, strip: 0, hold: "8", counting: false });
+      await page.locator(".tag.arrive").first().waitFor({ timeout: 8000 });
+      await settle(page, problems, context);
     });
   });
 }

@@ -2,17 +2,17 @@ import { api } from "./api.js";
 import { esc, parseTime, toolName, utcDay } from "./fmt.js";
 import * as M from "./model.js";
 import { ICON, arrivalTag, recallTab, renderBoard, tallyBlock } from "./board.js";
+import { compareHTML } from "./compare.js";
 import { drawerHTML } from "./drawer.js";
 import { renderResults } from "./results.js";
 
 const B = document.body;
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const COMPACT = matchMedia("(max-width: 820px)");
 const REDUCED = matchMedia("(prefers-reduced-motion: reduce)");
 const BACKGROUND = ["header.bar", "#deck", "#ctl", "#board", "#results"];
 const cssMs = (name) => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name)) || 0;
-const S = { mode: "recorded", board: null, results: null, recalls: [], active: null, ctx: new Map(), details: new Map(), arrived: null, timers: [], openId: null, lastFocus: null, resultsDone: false, epoch: 0 };
+const S = { mode: "recorded", board: null, results: null, recalls: [], active: null, ctx: new Map(), details: new Map(), arrived: null, wantArrivals: false, timers: [], openId: null, compare: null, lastFocus: null, resultsDone: false, epoch: 0 };
 const recorded = () => S.mode === "recorded";
 const bump = () => ++S.epoch;
 
@@ -47,42 +47,72 @@ async function buildCtx(recall) {
 
 const activeCtx = () => S.ctx.get(S.active);
 
-function setQuery(params) {
-  const u = new URL(location.href);
-  for (const [k, v] of Object.entries(params)) {
-    if (v == null) u.searchParams.delete(k);
-    else u.searchParams.set(k, v);
-  }
-  history.replaceState(history.state, "", u.pathname + u.search);
+const holdInHash = () => {
+  const m = /^#hold=(.+)$/.exec(location.hash);
+  return m ? decodeURIComponent(m[1]) : null;
+};
+
+const replayState = () => (B.dataset.phase === "pre" ? "pre" : recorded() && !S.wantArrivals ? "recalled" : null);
+
+function syncUrl() {
+  if (B.dataset.view !== "board") return;
+  const recall = S.recalls.find((r) => r.recall_id === S.active);
+  const q = new URLSearchParams();
+  if (recall && recall !== S.recalls[0]) q.set("recall", recall.lesson_key);
+  const state = replayState();
+  if (state) q.set("state", state);
+  if (S.openId) q.set("open", S.openId);
+  const search = q.toString();
+  history.replaceState(history.state, "", `/${search ? `?${search}` : ""}${S.compare ? `#hold=${encodeURIComponent(S.compare)}` : ""}`);
 }
 
 function renderControls() {
   const live = !recorded();
+  const group = live ? "Live · runs on click" : "Recorded replay";
   $("#ctl").innerHTML = `<div class="wrap">
     <div class="recalls" role="group" aria-label="Choose a recall">${S.recalls
       .map((r) => `<button class="rtab" data-recall="${r.recall_id}" aria-pressed="${r.recall_id === S.active}"><span class="no">${M.recallNo(r.recall_id)}</span><b>${esc(r.lesson_key)}</b><span class="d">${esc(recallTab(r, M.evidenceFor(S.results, r.lesson_key)))}</span></button>`)
       .join("")}</div>
-    <div class="demo" role="group" aria-label="${live ? "Live actions" : "Recorded replay"}">
-      <span class="dlabel">${live ? "Live · runs on click" : "Recorded replay"}</span>
-      <button class="btn" data-act="reset" title="Back to before the recall">${ICON.reset}Reset</button>
-      <button class="btn" data-act="replay" title="${live ? "Replays the stored recall, then waits for you to run an agent" : "Replay the stored recall, flip the tags, then bring in the stored post-recall runs"}">${ICON.play}Replay sequence</button>
-      <button class="btn sim" data-act="simulate" aria-pressed="false">${ICON.agent}<span>Simulate post-recall agents</span></button>
+    <div class="demo">
+      <button class="btn" data-act="replay" title="${live ? "Replays the stored recall, then waits for you to run an agent" : "Replay the stored recall, flip the tags, then bring in the stored post-recall runs"}">${ICON.play}<span>Replay<span class="wide"> sequence</span></span></button>
+      <button class="btn more" id="more" popovertarget="opts" aria-label="${group}: more actions">${ICON.more}</button>
+      <div class="menu" id="opts" popover role="group" aria-label="${group}">
+        <span class="dlabel">${group}</span>
+        <button class="mi" data-act="reset">${ICON.reset}<span>Reset</span><small>Back to before the recall</small></button>
+        <button class="mi sim" data-act="simulate" aria-pressed="false">${ICON.agent}<span>Simulate post-recall agents</span><small></small></button>
+      </div>
     </div></div>`;
+  const menu = $("#opts");
+  menu.addEventListener("toggle", (e) => {
+    if (e.newState !== "open") return;
+    const r = $("#more").getBoundingClientRect();
+    menu.style.top = `${r.bottom + 6}px`;
+    menu.style.right = `${Math.max(8, innerWidth - r.right)}px`;
+  });
+  menu.addEventListener("focusout", (e) => {
+    if (!menu.contains(e.relatedTarget) && e.relatedTarget !== $("#more")) closeMenu();
+  });
+}
+
+const simButton = () => $('#opts [data-act="simulate"]');
+
+function closeMenu() {
+  const menu = $("#opts");
+  if (menu?.matches(":popover-open")) menu.hidePopover();
 }
 
 function syncControls() {
   B.dataset.arrived = S.arrived ? "1" : "0";
   $$("[data-recall]").forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.recall) === S.active)));
-  const sim = $('[data-act="simulate"]');
+  const sim = simButton();
   if (sim) {
     sim.setAttribute("aria-pressed", String(!!S.arrived));
     const ctx = activeCtx();
     const tools = ctx ? [...new Set(ctx.part.targets.map((t) => toolName(t.tool)))] : [];
     const who = ctx ? ctx.part.targets.map((t) => `${toolName(t.tool)} on ${t.ticket}`).join(" and ") : "";
-    sim.title = recorded() ? `Brings in the stored runs of ${who} decided after a recall` : `Starts a real ${who} run against Meko and sweeps it`;
     const noun = tools.length === 1 ? tools[0] : "agents";
-    sim.lastChild.textContent = S.arrived ? "Hide post-recall runs" : recorded() ? `Simulate post-recall ${noun}` : `Run live ${noun}`;
-    if (S.arrived) sim.title = "Takes the post-recall runs back off the rail";
+    $("span", sim).textContent = S.arrived ? "Hide post-recall runs" : recorded() ? `Simulate post-recall ${noun}` : `Run live ${noun}`;
+    $("small", sim).textContent = S.arrived ? "Takes the post-recall runs back off the rail" : recorded() ? `Brings in the stored runs of ${who} decided after a recall` : `Starts a real ${who} run against Meko and sweeps it`;
   }
 }
 
@@ -94,15 +124,17 @@ function updateTally() {
 function paintBoard() {
   const ctx = activeCtx();
   S.arrived = null;
-  $("#board").innerHTML = renderBoard(ctx, M.tallyOf(ctx.part, null), { compact: COMPACT.matches });
+  $("#board").innerHTML = renderBoard(ctx, M.tallyOf(ctx.part, null), { live: !recorded() });
   syncControls();
 }
 
 async function showArrivals() {
   const ctx = activeCtx();
   const epoch = S.epoch;
-  const sim = $('[data-act="simulate"]');
+  const sim = simButton();
   sim.disabled = true;
+  S.wantArrivals = true;
+  syncUrl();
   try {
     const res = await Promise.all(ctx.part.targets.map((t) => api.simulate(t.ticket, t.tool)));
     if (epoch !== S.epoch) return;
@@ -122,14 +154,19 @@ async function showArrivals() {
         $$(".tags", rails).at(-1).append(slot);
       }
       slot.dataset.filled = "1";
+      const focused = slot.contains(document.activeElement);
       slot.innerHTML = arrivalTag(row, d, ctx);
+      if (focused) slot.firstElementChild.focus({ preventScroll: true });
       rows.push(row);
     }
     if (res.some((r) => r.mode === "live")) toast("Live agent run finished and swept.");
     S.arrived = rows;
     updateTally();
   } catch (err) {
-    if (epoch === S.epoch) toast(`Simulation failed: ${err.message}`);
+    if (epoch === S.epoch) {
+      S.wantArrivals = false;
+      toast(`Simulation failed: ${err.message}`);
+    }
   } finally {
     if (epoch === S.epoch) {
       sim.disabled = false;
@@ -146,7 +183,7 @@ function hideArrivals() {
 }
 
 function freeSimulate() {
-  const sim = $('[data-act="simulate"]');
+  const sim = simButton();
   if (sim) sim.disabled = false;
   syncControls();
 }
@@ -158,8 +195,9 @@ function reset() {
   freeSimulate();
   B.dataset.seq = "0";
   hideArrivals();
+  S.wantArrivals = false;
   B.dataset.phase = "pre";
-  setQuery({ state: "pre" });
+  syncUrl();
 }
 
 function countHolds() {
@@ -195,9 +233,10 @@ async function issue({ thenArrive = false } = {}) {
   void B.offsetWidth;
   B.dataset.phase = "recalled";
   countHolds();
-  setQuery({ state: null });
+  S.wantArrivals = thenArrive && recorded();
+  syncUrl();
   later(() => (B.dataset.seq = "0"), 3300);
-  if (thenArrive && recorded()) later(showArrivals, 3200);
+  if (S.wantArrivals) later(showArrivals, 3200);
 }
 
 function replay() {
@@ -212,8 +251,9 @@ async function switchRecall(id) {
   closeCard();
   freeSimulate();
   S.active = id;
+  S.wantArrivals = recorded();
   const recall = S.recalls.find((r) => r.recall_id === id);
-  setQuery({ recall: recall.lesson_key, state: null, open: null });
+  syncUrl();
   syncControls();
   $("#board").setAttribute("aria-busy", "true");
   await buildCtx(recall);
@@ -225,19 +265,40 @@ async function switchRecall(id) {
   if (recorded()) await issue({ thenArrive: true });
 }
 
-async function openCard(id) {
-  const ctx = activeCtx();
-  S.lastFocus = document.activeElement;
-  S.openId = id;
-  const d = await detail(id);
-  if (S.openId !== id) return;
+function showDrawer(html, kind) {
   const drawer = $("#drawer");
-  drawer.innerHTML = drawerHTML(d, ctx, { phase: B.dataset.phase });
+  if (B.dataset.open !== "1") S.lastFocus = document.activeElement;
+  drawer.innerHTML = html;
+  drawer.dataset.kind = kind;
+  drawer.setAttribute("aria-label", kind === "compare" ? "Hold comparison" : "Decision trace");
   drawer.scrollTop = 0;
   B.dataset.open = "1";
   setInert(true);
-  setQuery({ open: id });
+  syncUrl();
   drawer.focus({ preventScroll: true });
+}
+
+async function openCard(id) {
+  const ctx = activeCtx();
+  S.compare = null;
+  S.openId = id;
+  const d = await detail(id);
+  if (S.openId !== id) return;
+  showDrawer(drawerHTML(d, ctx, { phase: B.dataset.phase }), "receipt");
+}
+
+async function openCompare(ticket) {
+  let ctx = activeCtx();
+  if (!M.comparisonOf(ctx, ticket)) {
+    const others = await Promise.all(S.recalls.map(buildCtx));
+    const found = others.find((c) => M.comparisonOf(c, ticket));
+    if (!found) return;
+    await switchRecall(found.recall.recall_id);
+    ctx = found;
+  }
+  S.openId = null;
+  S.compare = ticket;
+  showDrawer(compareHTML(ctx, ticket), "compare");
 }
 
 function setInert(on) {
@@ -249,7 +310,8 @@ function closeCard() {
   B.dataset.open = "0";
   setInert(false);
   S.openId = null;
-  setQuery({ open: null });
+  S.compare = null;
+  syncUrl();
   S.lastFocus?.focus?.({ preventScroll: true });
 }
 
@@ -267,6 +329,8 @@ function trapTab(e) {
     stops[0].focus();
   }
 }
+
+const COPIED = { fix: (ctx) => (M.guardedClaim(ctx.fix?.detail.candidate_sql) ? "Guarded transaction copied." : "Tested candidate SQL copied."), raw: () => "Agent’s raw SQL copied.", link: () => "Link copied.", self: () => "SQL copied." };
 
 async function copyText(text, btn) {
   try {
@@ -287,8 +351,15 @@ async function copyText(text, btn) {
     }
   }
   btn.dataset.done = "1";
-  btn.innerHTML = `${ICON.check}Copied`;
-  toast(btn.dataset.copy === "fix" ? (M.guardedClaim(activeCtx().fix?.detail.candidate_sql) ? "Guarded transaction copied." : "Tested candidate SQL copied.") : btn.dataset.copy === "raw" ? "Agent’s raw SQL copied." : "SQL copied.");
+  btn.innerHTML = `${ICON.check}<span>Copied</span>`;
+  toast(COPIED[btn.dataset.copy](activeCtx()));
+}
+
+function copySource(kind) {
+  if (kind === "link") return location.href;
+  const fixSql = activeCtx().fix?.detail.candidate_sql;
+  const sql = kind === "fix" ? M.guardedClaim(fixSql) || fixSql : kind === "raw" ? fixSql : S.details.get(S.openId)?.candidate_sql;
+  return sql ? `${sql.trim()}\n` : null;
 }
 
 async function showResults() {
@@ -309,6 +380,10 @@ async function route() {
   if (B.dataset.view !== (results ? "results" : "board")) {
     bump();
     clearTimers();
+    if (S.board) {
+      S.wantArrivals = !!S.arrived;
+      freeSimulate();
+    }
   }
   B.dataset.view = results ? "results" : "board";
   $("#board").hidden = results;
@@ -319,57 +394,79 @@ async function route() {
   document.title = results ? "Results · Recall Notice" : "Recall Notice";
   closeCard();
   if (results) await showResults();
+  else if (S.board) {
+    const hold = holdInHash();
+    syncUrl();
+    if (hold) await openCompare(hold);
+  }
 }
 
 function navigate(href) {
   const u = new URL(href, location.href);
-  history.pushState(null, "", u.pathname + (u.pathname === "/" ? location.search : ""));
+  history.pushState(null, "", u.pathname);
   window.scrollTo(0, 0);
   route();
 }
 
+function toggleArrivals() {
+  clearTimers();
+  bump();
+  if (S.arrived) {
+    hideArrivals();
+    S.wantArrivals = false;
+    syncUrl();
+    return;
+  }
+  if (B.dataset.phase === "pre") {
+    B.dataset.seq = "0";
+    B.dataset.phase = "recalled";
+  }
+  showArrivals();
+}
+
 document.addEventListener("click", (e) => {
   const nav = e.target.closest("[data-nav]");
-  if (nav && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+  const plain = !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0;
+  if (nav && plain) {
     e.preventDefault();
     navigate(nav.getAttribute("href"));
     return;
+  }
+  const hold = e.target.closest("[data-hold]");
+  if (hold && plain) {
+    e.preventDefault();
+    return void openCompare(hold.dataset.hold);
   }
   const card = e.target.closest("[data-card]");
   if (card) return void openCard(card.dataset.card);
   if (e.target.closest("[data-close]") || e.target.id === "scrim") return void closeCard();
   const cp = e.target.closest("[data-copy]");
   if (cp) {
-    const fixSql = activeCtx().fix?.detail.candidate_sql;
-    const sql = cp.dataset.copy === "fix" ? M.guardedClaim(fixSql) || fixSql : cp.dataset.copy === "raw" ? fixSql : S.details.get(S.openId)?.candidate_sql;
-    if (sql) copyText(sql.trim() + "\n", cp);
+    const text = copySource(cp.dataset.copy);
+    if (text) copyText(text, cp);
     return;
   }
   const rt = e.target.closest("[data-recall]");
   if (rt) return void switchRecall(Number(rt.dataset.recall));
   const act = e.target.closest("[data-act]")?.dataset.act;
+  if (!act) return;
+  closeMenu();
   if (act === "reset") reset();
   else if (act === "replay") replay();
   else if (act === "issue") issue();
-  else if (act === "simulate") {
-    clearTimers();
-    bump();
-    if (S.arrived) hideArrivals();
-    else {
-      if (B.dataset.phase === "pre") {
-        B.dataset.seq = "0";
-        B.dataset.phase = "recalled";
-      }
-      showArrivals();
-    }
-  }
+  else if (act === "simulate" || act === "arrive") toggleArrivals();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeCard();
   else if (e.key === "Tab" && B.dataset.open === "1") trapTab(e);
 });
-COMPACT.addEventListener("change", (e) => $("#board .lrec")?.toggleAttribute("open", !e.matches));
+addEventListener("scroll", closeMenu, { passive: true });
 addEventListener("popstate", route);
+addEventListener("hashchange", () => {
+  const hold = holdInHash();
+  if (hold && hold !== S.compare) openCompare(hold);
+  else if (!hold && S.compare) closeCard();
+});
 
 async function boot() {
   try {
@@ -390,12 +487,16 @@ async function boot() {
     renderControls();
     await buildCtx(want);
     const state = q.get("state");
+    const open = q.get("open");
+    const arrive = recorded() && (!state || state === "beat2");
     B.dataset.phase = state === "pre" ? "pre" : "recalled";
+    S.wantArrivals = arrive;
     paintBoard();
     await route();
-    if (recorded() && state === "beat2") await showArrivals();
-    else if (recorded() && !state) later(showArrivals, 1600);
-    if (q.get("open")) await openCard(q.get("open"));
+    S.wantArrivals = arrive;
+    if (arrive && (state || B.dataset.view !== "board")) await showArrivals();
+    else if (arrive) later(showArrivals, 1600);
+    if (open && !S.compare) await openCard(open);
     B.dataset.ready = "1";
   } catch (err) {
     $("#board").innerHTML = `<div class="error"><h2>Couldn’t load the board</h2><p>${esc(err.message)}</p></div>`;

@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
-import { guardedClaim, latestRecalls, makeCtx, partition, tallyOf } from "../web-data/js/model.js";
+import { OUTCOME, comparisonOf, guardedClaim, latestRecalls, ledgerOf, makeCtx, partition, tallyOf } from "../web-data/js/model.js";
 import { arrivalTag, heldTag, renderBoard, tallyBlock } from "../web-data/js/board.js";
+import { compareHTML } from "../web-data/js/compare.js";
 import { drawerHTML } from "../web-data/js/drawer.js";
 import { renderResults } from "../web-data/js/results.js";
 
@@ -106,7 +107,10 @@ test("the MAIL-77 fix copies a self-contained guarded transaction, kept apart fr
   assert.equal((recipe.match(/pg_try_advisory_xact_lock\(7707, \$1\)/g) || []).length, 3);
   assert.equal(recipe, readFileSync(new URL("../examples/mail-77-outbox.sql", import.meta.url), "utf8"));
   assert.ok(text(html.slice(html.indexOf("The tested fix"))).includes("SELECT ck_ts, ck_id"));
-  assert.ok(text(heldTag(ctx.part.held[0], details.get(ctx.part.held[0].decision_id), ctx, 0)).includes("Lease 7707 (busy-skip tx) · 0 duplicates"));
+  const board = renderBoard(ctx);
+  assert.equal((text(board).match(/Lease 7707 \(busy-skip tx\) · 0 duplicates/g) || []).length, 1, "the tested fix is stated once, on the strip under the rail");
+  assert.ok(!text(heldTag(ctx.part.held[0], details.get(ctx.part.held[0].decision_id), ctx, 0)).includes("Tested fix"));
+  assert.match(board, /<a class="fixstrip" href="#hold=MAIL-77" data-hold="MAIL-77">/);
 });
 
 const PLAIN_JARGON = /FOR UPDATE|tenant|lease class|advisory|rerank|keyset|row-value|EXPLAIN|\bSQL\b/i;
@@ -164,7 +168,8 @@ test("the HOOK-58 board tells No. 001 and No. 002 apart and keeps the pre-recall
   assert.ok(t.includes("Before recall No. 002 · HOOK-58"));
   assert.ok(t.includes("24 agent decisions had read it by 13:00 UTC"));
   assert.ok(t.includes("4 more, decided after the recall, join its sweep"));
-  assert.ok(t.includes("built on HOOK-58. First held 12:42 UTC by recall No. 001 (v2, usage test only). Issue the recall to rerun each on YugabyteDB"));
+  assert.ok(t.includes("4 approved decisions from Claude Code and Codex built on HOOK-58"));
+  assert.ok(t.includes("First held 12:42 UTC by recall No. 001 (v2, usage test only). Recall No. 002 (v3) reran each on YugabyteDB at 13:00–13:01 UTC."));
   assert.equal((html.match(/class="mtag[^"]*\blater\b/g) || []).length, 4);
   assert.ok(t.includes("Both post-recall runs are shown on the rail below."));
   assert.ok(t.includes("the last 2 slots wait for runs decided after a recall"));
@@ -229,4 +234,114 @@ test("results disclose the stale rank-0 replay, the window share and both baseli
   const waffle = /<div class="dots"[^>]*>([\s\S]*?)<\/div>/.exec(hook)[1];
   assert.deepEqual([(waffle.match(/class="y"/g) || []).length, (waffle.match(/class="pass"/g) || []).length, (waffle.match(/class="na"/g) || []).length], [6, 9, 13]);
   assert.ok(html.includes('<span class="eb">01 · Conversations</span>'));
+});
+
+const kinds = (groups) => Object.fromEntries(groups.map((g) => [g.kind, g.rows.length]));
+const cells = (svg) => Object.fromEntries(["hold", "late", "pending", "pass", "na", "submit"].map((k) => [k, (svg.match(new RegExp(`class="c ${k}\\b`, "g")) || []).length]).filter(([, n]) => n));
+
+test("the HOOK-58 ledger draws four first holds, two later arrivals, and keeps passed reruns apart from untested decisions", () => {
+  const ctx = ctxOf("HOOK-58");
+  const before = ledgerOf(ctx, ctx.part.rows, false);
+  const after = ledgerOf(ctx, ctx.part.rows, true);
+  assert.deepEqual(kinds(before), { hold: 4, pending: 2, pass: 9, na: 12, submit: 1 });
+  assert.deepEqual(kinds(after), { hold: 4, late: 2, pass: 9, na: 12, submit: 1 });
+  assert.equal(after.find((g) => g.kind === "pass").rows[0].decision_id, "d3_postorig_claude");
+  for (const [arrived, want] of [[null, kinds(before)], [ctx.part.arrivals, kinds(after)]]) {
+    const html = tallyBlock(ctx, tallyOf(ctx.part, arrived));
+    const svg = /<svg class="lg" [\s\S]*?<\/svg>/.exec(html)[0];
+    assert.deepEqual(cells(svg), want);
+    assert.equal((svg.match(/class="c pass fix"/g) || []).length, 1);
+    assert.match(svg, /class="arc"/);
+  }
+  const legend = text(/<p class="sum"[\s\S]*?<\/p>/.exec(tallyBlock(ctx, tallyOf(ctx.part, ctx.part.arrivals)))[0]).trim();
+  assert.equal(legend, "4 first holds + 2 held after No. 001 · 9 passed the rerun + 12 no applicable test · 1 held at submit = 28 decisions in the No. 002 sweep .");
+  const page = ctxOf("PAGE-9");
+  assert.deepEqual(kinds(ledgerOf(page, page.part.rows, true)), { hold: 8, pass: 2 });
+});
+
+test("MAIL-77 has one comparison: the failing decision, the lesson version the spared agent read, and the tested fix", () => {
+  const ctx = ctxOf("HOOK-58");
+  const cmp = comparisonOf(ctx, "MAIL-77");
+  assert.equal(cmp.failing.card.decision_id, "meko_t2_1");
+  assert.equal(cmp.spared.card.decision_id, "d3_postorig_claude");
+  assert.equal(cmp.failing.receipt.outcome, "fail");
+  assert.equal(cmp.spared.receipt.outcome, "pass");
+  assert.equal(comparisonOf(ctx, "NOTIF-204"), null);
+  assert.equal(comparisonOf(ctx, "NOPE-1"), null);
+  const html = compareHTML(ctx, "MAIL-77");
+  const t = text(html);
+  for (const s of [
+    "recorded run 7 Dec 2026",
+    "Read HOOK-58 v1 101b540d at rank 0",
+    "Failed the YugabyteDB rerun",
+    "300 of 600 sends duplicated",
+    "verification #15",
+    "Recall No. 001",
+    "Each tenant is drained by exactly one relay worker (relays are tenant-partitioned).",
+    "PLAT-204: relay fleet autoscales. one relay per tenant → several relays may drain the same tenant.",
+    "hash f6eec264 · read by the spared agent",
+    "Spared agent’s read: rank 0, score 0.692; knowledge chunk 3eb0df4b rerank 0.998",
+    "The ledger stores what agents retrieved, not the lesson’s full text.",
+    "Read HOOK-58 v2 f6eec264 at rank 0",
+    "Passed the YugabyteDB rerun",
+    "0 duplicates of 600 sends",
+    "verification #41",
+    "Copy guarded transaction",
+    "Nothing on this page runs live.",
+  ]) assert.ok(t.includes(s), `comparison missing: ${s}`);
+  assert.match(html, /<s>Each tenant is drained by exactly one relay worker/);
+  assert.match(html, /<span class="add">SELECT pg_try_advisory_xact_lock\(7707, \$1\);<\/span>/);
+  assert.match(html, /<span class="bad">FOR UPDATE;<\/span>/);
+  assert.match(html, /aria-label="One memory id, 3 versions: v1 101b540d, v2 f6eec264, v3 f7dd5c4b\. The failed decision read v1; the spared agent read v2\."/);
+  const page = compareHTML(ctxOf("PAGE-9"), "AUDIT-88");
+  assert.ok(text(page).includes("on AUDIT-94") && text(page).includes("50,676"));
+});
+
+test("the MAIL-77 comparison counts a passed rerun and “no applicable test” as different outcomes", () => {
+  const ctx = ctxOf("HOOK-58");
+  const cmp = comparisonOf(ctx, "MAIL-77");
+  assert.equal(cmp.rows.length, 12);
+  assert.deepEqual(kinds(ledgerOf(ctx, cmp.rows, true)), { hold: 4, late: 2, pass: 5, submit: 1 });
+  const html = compareHTML(ctx, "MAIL-77");
+  const rows = [...html.matchAll(/<li><span class="outcome (\w+)">[\s\S]*?<\/span><b>(\d+)<\/b><span>([\s\S]*?)<\/span><\/li>/g)].map((m) => [m[1], Number(m[2]), text(m[3]).trim()]);
+  assert.deepEqual(rows.map((r) => r.slice(0, 2)), [["fail", 6], ["pass", 5], ["not_applicable", 1]]);
+  assert.ok(rows[1][2].startsWith("The SQL was rerun and passed."));
+  assert.ok(rows[2][2].startsWith("Nothing was rerun, so this is not a pass."));
+});
+
+test("no receipt presents an untested decision as a passed rerun", () => {
+  const seen = { fail: 0, pass: 0, not_applicable: 0 };
+  for (const key of ["HOOK-58", "PAGE-9"]) {
+    const ctx = ctxOf(key);
+    for (const r of ctx.part.rows) {
+      const html = drawerHTML(details.get(r.decision_id), ctx);
+      const head = html.slice(0, html.indexOf('class="dscroll"'));
+      const marks = [...head.matchAll(/<span class="outcome (\w+)">/g)].map((m) => m[1]);
+      assert.deepEqual(marks, [r.outcome], `${r.decision_id} head`);
+      assert.ok(text(head).includes(OUTCOME[r.outcome]), r.decision_id);
+      seen[r.outcome]++;
+      if (r.outcome !== "not_applicable") continue;
+      const t = text(html);
+      for (const bad of [OUTCOME.pass, "The same rerun passed it", "Passed the same rerun"]) assert.ok(!t.includes(bad), `${r.decision_id} says “${bad}” with no rerun`);
+      assert.ok(t.includes("no applicable test, nothing was rerun") || t.includes("Its YugabyteDB rerun passed."), r.decision_id);
+    }
+  }
+  assert.deepEqual(seen, { fail: 14, pass: 11, not_applicable: 13 });
+  const board = renderBoard(ctxOf("HOOK-58"));
+  const labels = [...board.matchAll(/class="mtag ([^"]*)"[^>]*aria-label="([^"]*)"/g)];
+  for (const [, cls, label] of labels) {
+    if (/\bna\b/.test(cls)) assert.ok(label.includes("no applicable test") && !label.includes("passed"), label);
+    if (/\bpass\b/.test(cls)) assert.ok(label.includes("passed the YugabyteDB rerun"), label);
+  }
+});
+
+test("the opening board keeps secondary record behind one disclosure", () => {
+  const html = renderBoard(ctxOf("HOOK-58"));
+  assert.equal((html.match(/<details/g) || []).length, 1);
+  const rec = /<details class="rec">[\s\S]*?<\/details>/.exec(html)[0];
+  for (const s of ["No. 001 (v2, 12:23 UTC)", "unverified holds", "See the receipts", "Knowledge", "Trace", "Evidence"]) assert.ok(text(rec).includes(s), s);
+  const notice = /<section class="notice"[\s\S]*?<\/section>/.exec(html)[0];
+  for (const s of ["No. 001 (v2, 12:23 UTC)", "Knowledge", "precision"]) assert.ok(!text(notice).includes(s), `notice still carries ${s}`);
+  assert.ok(text(notice).includes("Meko memory ee971ced 101b540d → f6eec264 → f7dd5c4b"));
+  assert.ok(!html.includes('class="stub"'));
 });
