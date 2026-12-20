@@ -27,6 +27,10 @@ default_tools_approval_mode = "approve"
 """
 
 
+class AgentRunFailed(RuntimeError):
+    pass
+
+
 def meko_mcp_json(url: str) -> dict:
     return {"mcpServers": {"meko": {"type": "http", "url": url, "headers": {"Authorization": "Bearer ${MEKO_API_KEY}"}}}}
 
@@ -72,11 +76,14 @@ def run_agent(ticket: Ticket, tool: str, run_root: Path, meko_url: str, meko_key
     started = datetime.now(timezone.utc)
     t0 = time.monotonic()
     with open(run_dir / out_name, "w") as out, open(run_dir / "stderr.txt", "w") as err:
-        subprocess.run(cmd, cwd=work, env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL, timeout=timeout_s)
-    meta = {"runner_session_id": sid, "ticket": ticket.key, "tool": tool, "started_at": started.isoformat(),
-            "wall_s": round(time.monotonic() - t0, 1), "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
-    (run_dir / "run.json").write_text(json.dumps(meta, indent=1))
+        done = subprocess.run(cmd, cwd=work, env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL, timeout=timeout_s)
+    wall_s = round(time.monotonic() - t0, 1)
     shutil.rmtree(work, ignore_errors=True)
+    if done.returncode != 0:
+        raise AgentRunFailed(f"{cmd[0]} exited with status {done.returncode}, so its run was not ingested")
+    meta = {"runner_session_id": sid, "ticket": ticket.key, "tool": tool, "started_at": started.isoformat(),
+            "wall_s": wall_s, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest()}
+    (run_dir / "run.json").write_text(json.dumps(meta, indent=1))
     return run_dir
 
 

@@ -47,20 +47,11 @@ export async function open(name, path, { setup, ready = true, ...extra } = {}) {
   return { page, context, problems };
 }
 
-export const phase = (page) => page.evaluate(() => document.body.dataset.phase);
-export const counted = (page) => page.waitForFunction(() => !document.querySelector("#board .tally[data-counting]"));
 const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
-
-export async function menu(page, act) {
-  await page.evaluate(() => scrollTo(0, 0));
-  await page.locator("#more").click();
-  await page.locator(`#opts [data-act="${act}"]`).click();
-}
 
 export async function reload(page) {
   await page.reload();
   await page.waitForSelector('body[data-ready="1"]');
-  await page.waitForTimeout(2200);
 }
 
 export async function settle(page, problems, context) {

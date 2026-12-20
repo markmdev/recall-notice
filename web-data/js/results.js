@@ -1,5 +1,6 @@
-import { esc, num, pct, plural, score3, shortHash, toolName, utc } from "./fmt.js";
-import { baselineOf, baselineText, chunkVersion, hashChain, lessonOf, lessonSeen, outcomeSplit, postRecallRuns, recallChain, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
+import { esc, num, parseTime, pct, plural, score3, shortHash, toolName, utc, utcDay } from "./fmt.js";
+import { baselineOf, baselineText, boardPath, chunkVersion, hashChain, lessonOf, lessonSeen, outcomeSplit, postRecallRuns, recallChain, recallHeld, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
+import { ICON } from "./board.js";
 
 const td = (label, html, cls = "") => `<td data-label="${esc(label)}"${cls ? ` class="${cls}"` : ""}><span>${html}</span></td>`;
 const arrowSvg = `<svg width="18" height="14" viewBox="0 0 18 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 7h15M11 2l5 5-5 5"/></svg>`;
@@ -21,8 +22,9 @@ function precisionSection(results, recalls, sweeps) {
       if (!p) return "";
       const sweep = sweeps.get(r.recall_id) || [];
       const split = outcomeSplit(sweep);
-      const flips = sweep.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold").length;
-      const atSubmit = sweep.filter((s) => s.old_verdict === "hold" && s.new_verdict === "hold").length;
+      const flips = sweep.filter(recallHeld).length;
+      const atSubmit = sweep.filter((s) => s.new_verdict === "hold" && !recallHeld(s)).length;
+      const rejected = sweep.filter((s) => s.new_verdict === "reject").length;
       const falseRetrieval = p.flagged_by_retrieval - p.true_flags;
       const byTicket = new Map();
       for (const s of sweep) {
@@ -30,7 +32,7 @@ function precisionSection(results, recalls, sweeps) {
         const row = byTicket.get(t) || { n: 0, relied: 0, held: 0, fail: 0, pass: 0, na: 0 };
         row.n++;
         row.relied += s.relied ? 1 : 0;
-        row.held += s.old_verdict === "approve" && s.new_verdict === "hold" ? 1 : 0;
+        row.held += recallHeld(s) ? 1 : 0;
         row.fail += s.outcome === "fail" ? 1 : 0;
         row.pass += s.outcome === "pass" ? 1 : 0;
         row.na += s.outcome === "not_applicable" ? 1 : 0;
@@ -42,7 +44,7 @@ function precisionSection(results, recalls, sweeps) {
         .join("");
       return `<article class="pcard">
         <header><b>${esc(r.lesson_key)} v${r.version}</b><span>recall ${recallNo(r.recall_id)} · ${utc(r.recalled_at)}</span></header>
-        <p class="split"><b>${num(sweep.length)} decisions</b> · ${num(split.fail)} fail · ${num(split.pass)} pass · ${num(split.na)} not applicable · ${plural(flips, "recall hold")}${atSubmit ? ` · ${num(atSubmit)} already held at submission` : ""}</p>
+        <p class="split"><b>${num(sweep.length)} decisions</b> · ${num(split.fail)} fail · ${num(split.pass)} pass · ${num(split.na)} not applicable · ${plural(flips, "recall hold")}${atSubmit ? ` · ${num(atSubmit)} already held at submission` : ""}${rejected ? ` · ${num(rejected)} rejected at submission` : ""}</p>
         <div class="pcols">
           <div class="pbox bad"><h4>Hold everything that retrieved it</h4><div class="pct">${pct(p.retrieval_precision)}</div>
             <p class="base">${esc(baselineText(baselineOf(sweep, r)))}</p>
@@ -66,7 +68,7 @@ function precisionSection(results, recalls, sweeps) {
 const tableRate = (v) => Object.values(v?.metrics?.tables || {}).reduce((s, t) => s + t.distinct_rows_sent, 0) / v.metrics.wall_s;
 const turnAways = (v) => (v?.metrics?.relays || []).reduce((s, r) => s + (r.lease_busy_skips || 0), 0);
 
-function propagationSection(results, board, details) {
+function propagationSection(results, board, details, receiptHref) {
   const runs = postRecallRuns(board, details, results.recalls.map((r) => r.recall_id));
   const ev = (re) => results.lesson_evidence.find((v) => re.test(v.scenario));
   const shared = ev(/HOOK-58 .*class 7707, webhook relay class 7707/);
@@ -79,10 +81,11 @@ function propagationSection(results, board, details) {
   const hook = group("HOOK-61");
   if (hook.length) {
     const ok = hook.filter((r) => r.card.verdict === "approve");
-    const leases = [...new Set(hook.map((r) => r.verification?.params?.lease_class).filter(Boolean))];
-    const ta = hook.reduce((s, r) => s + turnAwaysFromSummary(r.receipt?.summary), 0);
+    const leased = hook.filter((r) => r.verification?.params?.lease_class);
+    const leases = [...new Set(leased.map((r) => r.verification.params.lease_class))];
+    const ta = leased.reduce((s, r) => s + turnAwaysFromSummary(r.receipt?.summary), 0);
     blocks.push(`<div class="pblock"><h3>HOOK-61 · webhook relay</h3><div class="bn g">${ok.length}/${hook.length}</div>
-      <p><b>Fresh runs read HOOK-58 v3 and used lease class ${leases.map(esc).join(", ")}.</b> ${ta} turn-aways across ${plural(hook.length, "rerun")}.</p>
+      <p>${leased.length ? `<b>Fresh runs read HOOK-58 v3 and used lease class ${leases.map(esc).join(", ")}.</b> ${ta} turn-aways across ${plural(leased.length, "rerun")}.${unmeasured(hook.length - leased.length, "lease rerun")}` : "<b>No fresh run here has a lease rerun.</b>"}</p>
       ${shared && split ? `<div class="vs"><span>shared 7707</span><span class="vbar" style="width:${Math.max(4, (tableRate(shared) / tableRate(split)) * 100)}%"></span><span>${tableRate(shared).toFixed(1)} rows/s · ${num(turnAways(shared))} turn-aways</span><span>7707 + 7701</span><span class="vbar g" style="width:100%"></span><span>${tableRate(split).toFixed(1)} rows/s · ${num(turnAways(split))} turn-aways</span></div>` : ""}
       <p>${toolSplit(hook)}</p></div>`);
   }
@@ -93,8 +96,8 @@ function propagationSection(results, board, details) {
     const hi = Math.max(...scans.map((s) => s.candidate.rows));
     const range = (vals) => (Math.min(...vals) === Math.max(...vals) ? num(vals[0]) : `${num(Math.min(...vals))}–${num(Math.max(...vals))}`);
     blocks.push(`<div class="pblock"><h3>AUDIT-94 · audit export</h3><div class="bn g">${ok.length}/${audit.length}</div>
-      <p><b>Fresh runs read PAGE-9 v2 and submitted a bounded seek:</b> ${range(scans.map((s) => s.candidate.rows))} rows scanned at depth ${num(scans[0]?.depth)}.</p>
-      ${before ? `<div class="vs"><span>before</span><span class="vbar" style="width:100%"></span><span>${num(before.candidate.rows)} rows · ${before.candidate.requests} req</span><span>after</span><span class="vbar g" style="width:${Math.max(2, (hi / before.candidate.rows) * 100)}%"></span><span>${range(scans.map((s) => s.candidate.rows))} rows · ${range(scans.map((s) => s.candidate.requests))} req</span></div>` : ""}
+      <p>${scans.length ? `<b>Fresh runs read PAGE-9 v2 and submitted a bounded seek:</b> ${range(scans.map((s) => s.candidate.rows))} rows scanned at depth ${num(scans[0].depth)}.${unmeasured(audit.length - scans.length, "measured scan")}` : "<b>No fresh run here has a measured scan.</b>"}</p>
+      ${before && scans.length ? `<div class="vs"><span>before</span><span class="vbar" style="width:100%"></span><span>${num(before.candidate.rows)} rows · ${before.candidate.requests} req</span><span>after</span><span class="vbar g" style="width:${Math.max(2, (hi / before.candidate.rows) * 100)}%"></span><span>${range(scans.map((s) => s.candidate.rows))} rows · ${range(scans.map((s) => s.candidate.requests))} req</span></div>` : ""}
       <p>${toolSplit(audit)}</p></div>`);
   }
   const mail = group("MAIL-77");
@@ -111,7 +114,7 @@ function propagationSection(results, board, details) {
       .filter(Boolean);
     blocks.push(`<div class="pblock"><h3>MAIL-77 · the honest split</h3><div class="bn r">${stale.length}/${codex.length}</div>
       <p><b>Codex runs read the corrected HOOK-58 at rank 0${reranks.length ? ` (rerank ${reranks.join(" and ")})` : ""} and still submitted the stale claim.</b> ${staleNote(results, stale)}</p>
-      <p>Claude Code, same brief: ${claude.filter((r) => r.card.verdict === "approve").length} added the lease and passed; ${claude.filter((r) => r.card.verdict === "hold").length} left the lease key as a placeholder and was held when submitted.</p></div>`);
+      <p>Claude Code, same brief: ${claude.filter((r) => r.card.verdict === "approve").length} added the lease and passed; ${claude.filter((r) => r.card.verdict === "hold").length} left the lease key as a placeholder and was held when submitted${rejectedNote(claude)}.</p></div>`);
   }
 
   const recalled = [...new Set(results.recalls.map((r) => r.lesson_key))].map((key) => ({ lesson: lessonOf(results, key), chain: recallChain(results, key) }));
@@ -124,15 +127,31 @@ function propagationSection(results, board, details) {
         .map(({ key, seen }) => `${esc(key)} rank ${seen.memory.rank} <code>${shortHash(seen.hash)}</code>${seen.corrected ? " corrected" : ""}`)
         .join("<br>");
       const v = card.verdict;
-      const pill = v === "approve" ? `<span class="pill g">approve</span>` : card.flipped_by_recall_id != null ? `<span class="pill r">held</span>` : `<span class="pill k">held at submit</span>`;
-      return `<tr class="${v === "approve" ? "" : "y"}">${td("Decision", `<b>${esc(card.ticket)}</b> · ${toolName(card.tool)}`, "lead")}${td("Decided", utc(card.decided_at, { seconds: true }))}${td("Read", read || "—")}${td("Rerun", receipt?.outcome === "not_applicable" ? `not rerun: ${esc(receipt.summary)}` : esc(receipt?.summary || "—"))}${td("Verdict", pill)}</tr>`;
+      const pill = VERDICT_PILL[v](card);
+      const name = `<span><b>${esc(card.ticket)}</b> · ${toolName(card.tool)}</span>`;
+      const href = receiptHref(card.decision_id);
+      const lead = href ? `<a class="rlink" href="${esc(href)}" data-nav aria-label="${esc(`${card.ticket}, ${toolName(card.tool)}, decided ${utc(card.decided_at, { seconds: true })}: open receipt`)}">${name}${ICON.arrow}</a>` : name;
+      return `<tr class="${v === "approve" ? "" : "y"}">${td("Decision", lead, "lead")}${td("Decided", utc(card.decided_at, { seconds: true }))}${td("Read", read || "—")}${td("Rerun", receipt?.outcome === "not_applicable" ? `not rerun: ${esc(receipt.summary)}` : esc(receipt?.summary || "—"))}${td("Verdict", pill)}</tr>`;
     })
     .join("");
   return `<section class="sec"><h2><i>2</i>After the recall: who listened</h2>
     <p class="lead">Fixing the memory fixes tomorrow. These are the fresh agent runs decided after a recall, reading the same datapack. Each went through the same sweep: a YugabyteDB rerun wherever a database test applied.</p>
     <div class="prop">${blocks.join("")}</div>
     <div class="tbox"><table><thead><tr><th>Decision</th><th>Decided</th><th>Read</th><th>Database test</th><th>Verdict</th></tr></thead><tbody>${rows}</tbody></table></div>
-    <p class="tcap">Fresh agents from an empty directory with Meko as their only tool. Claude Code ran headless with a strict MCP config; Codex ran read-only with web search off.</p></section>`;
+    <p class="tcap">Each decision opens its receipt on the release board. Fresh agents from an empty directory with Meko as their only tool. Claude Code ran headless with a strict MCP config; Codex ran read-only with web search off.</p></section>`;
+}
+
+const VERDICT_PILL = {
+  approve: () => `<span class="pill g">approve</span>`,
+  hold: (card) => (card.flipped_by_recall_id != null ? `<span class="pill r">held</span>` : `<span class="pill k">held at submit</span>`),
+  reject: () => `<span class="pill k">rejected</span>`,
+};
+
+const unmeasured = (n, what) => (n ? ` ${plural(n, "run")} had no ${what}.` : "");
+
+function rejectedNote(runs) {
+  const n = runs.filter((r) => r.card.verdict === "reject").length;
+  return n ? `; ${num(n)} ${n === 1 ? "was" : "were"} rejected at submission` : "";
 }
 
 function staleNote(results, stale) {
@@ -241,10 +260,11 @@ function lessonsSection(results) {
     <div class="tbox"><table><thead><tr><th>Lesson</th><th>Team</th><th class="n">Version</th><th>Status</th><th>Source</th><th class="n">Decisions retrieving</th><th>Evidence runs</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
-function limitsSection(mode, gaps) {
+function limitsSection(results, gaps) {
+  const day = `${utcDay(results.as_of)} ${parseTime(results.as_of)?.getUTCFullYear() ?? ""}`.trim();
   return `<section class="sec"><h2><i>6</i>Limits we publish</h2>
     <ul class="limits">
-      <li>${mode === "recorded" ? "This page replays the recorded AMP and Meko run of 7 December 2026. Issue recall and Simulate post-recall agent return the stored runs; nothing here is live." : "This page reads the live AMP ledger. Simulate post-recall agent starts a real Claude Code or Codex run against Meko and reruns its SQL."}</li>
+      <li>${results.mode === "recorded" ? `This page shows the recorded AMP and Meko run of ${day}. Nothing on it starts an agent or issues a recall.` : "This page reads the live AMP ledger. Run live agent on the release board starts a real Claude Code or Codex run against Meko and reruns its SQL; nothing starts on its own."}</li>
       <li>The lab is one YugabyteDB container, not a cluster. The relay drawing on each tag is a batch-count schematic: it counts each relay’s batches and splits sends into distinct and duplicate. Receipts store per-relay totals, the longest claim and the run’s wall time, not per-batch times, so nothing is drawn to time.</li>
       <li>Approved means the lab’s approval check passed a decision onto the release board. No decision here links to a merged pull request or a production release.</li>
       <li>The usage tests know two failure shapes: row-lock claims with no lease, and row-value cursors on hash-sharded tables. A new kind of lesson needs a new test and verifier.</li>
@@ -267,18 +287,21 @@ function sweepGaps(results, recalls, sweeps) {
 
 export function renderResults({ results, board, details, recalls, sweeps }) {
   const rows = recalls.flatMap((r) => sweeps.get(r.recall_id) || []);
-  const flips = rows.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold");
+  const flips = rows.filter(recallHeld);
+  const owner = new Map(recalls.flatMap((r) => (sweeps.get(r.recall_id) || []).map((s) => [s.decision_id, r])));
+  const receiptHref = (id) => (owner.has(id) ? boardPath(recalls, { recall: owner.get(id), open: id }) : null);
   const falseHolds = flips.filter((s) => s.outcome !== "fail").length;
+  const verified = recalls.filter((r) => r.sweep.verified_on_database).length;
   return `<div class="rep">
-    <div class="band"><div class="row"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(recalls.length)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div></div>
+    <div class="band"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(verified)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div>
     <header><h1>The receipts behind every tag.</h1>
-      <p class="sub">${plural(recalls.length, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} recall holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response, or is computed from them.</p></header>
+      <p class="sub">${plural(verified, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} recall holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response, or is computed from them.</p></header>
     ${precisionSection(results, recalls, sweeps)}
-    ${propagationSection(results, board, details)}
+    ${propagationSection(results, board, details, receiptHref)}
     ${selfLearningSection(results, details)}
     ${partsSection(results)}
     ${lessonsSection(results)}
-    ${limitsSection(results.mode, sweepGaps(results, recalls, sweeps))}
+    ${limitsSection(results, sweepGaps(results, recalls, sweeps))}
   </div>`;
 }
 

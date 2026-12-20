@@ -16,6 +16,7 @@ from .tickets import TICKETS
 LESSONS = Path(__file__).resolve().parents[2] / "lessons"
 WEB = Path(__file__).resolve().parents[2] / "web-data"
 TICKET_LESSON = {"MAIL-77": "HOOK-58", "HOOK-61": "HOOK-58", "AUDIT-88": "PAGE-9", "AUDIT-94": "PAGE-9"}
+TOOLS = ("claude_code", "codex")
 
 
 class RecallBody(BaseModel):
@@ -40,12 +41,15 @@ class SweepResponse(BaseModel):
     recall: dict
     sweep: list[dict]
     reconciliation: dict
+    run_targets: list[dict]
 
 
 class SimulateResponse(BaseModel):
     mode: str
     replayed: bool
     decisions: list[DecisionDetail]
+    swept: bool
+    reason: str | None
 
 
 class Source:
@@ -79,12 +83,19 @@ def _sweep(snap: dict, recall_id: int) -> list[dict]:
             if x["recall_id"] == recall_id]
 
 
+def run_targets(recalls: list[dict], recall: dict) -> list[dict]:
+    key = recall["lesson_key"]
+    if recall["recall_id"] != max(r["recall_id"] for r in recalls if r["lesson_key"] == key):
+        return []
+    return [{"ticket": ticket, "tool": tool} for ticket, lesson in TICKET_LESSON.items() if lesson == key for tool in TOOLS]
+
+
 def reconcile(sweep: list[dict], cards: list[dict]) -> dict:
     original = {c["decision_id"]: c["original_verdict"] for c in cards}
     pairs = [(r["old_verdict"], r["new_verdict"]) for r in sweep]
     count = lambda old, new: sum(1 for p in pairs if p == (old, new))
     board = {"recall_holds": count("approve", "hold"), "ended_approved": sum(1 for _, new in pairs if new == "approve"),
-             "held_at_submission": count("hold", "hold")}
+             "held_at_submission": count("hold", "hold"), "rejected_at_submission": sum(1 for _, new in pairs if new == "reject")}
     board["total"] = sum(board.values())
     conflicts = sorted(r["decision_id"] for r in sweep if r["old_verdict"] != original.get(r["decision_id"]))
     kept = sum(1 for old, new in pairs if old == new)
@@ -144,7 +155,8 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
         if recall is None:
             raise HTTPException(404, "no such recall")
         sweep = _sweep(s, recall_id)
-        return {"mode": src.mode, "recall": recall, "sweep": sweep, "reconciliation": reconcile(sweep, s["board"]["cards"])}
+        return {"mode": src.mode, "recall": recall, "sweep": sweep, "reconciliation": reconcile(sweep, s["board"]["cards"]),
+                "run_targets": run_targets(s["results"]["recalls"], recall)}
 
     @app.post("/api/recalls", response_model=RecallResponse)
     def post_recall(body: RecallBody):
@@ -169,13 +181,14 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
 
     @app.post("/api/simulate-post-recall", response_model=SimulateResponse)
     def simulate(body: SimulateBody):
-        if body.ticket not in TICKET_LESSON or body.tool not in ("claude_code", "codex"):
+        if body.ticket not in TICKET_LESSON or body.tool not in TOOLS:
             raise HTTPException(422, "unknown ticket or tool")
         if src.mode == "recorded":
             s = src.snap()
             ds = [d for d in s["decisions"].values() if d["card"]["after_recall"] and d["card"]["ticket"] == body.ticket
                   and d["card"]["tool"] == body.tool]
-            return {"mode": "recorded", "replayed": True, "decisions": ds}
+            reason = None if ds else f"the recording holds no {body.tool} run on {body.ticket} decided after a recall"
+            return {"mode": "recorded", "replayed": True, "decisions": ds, "swept": bool(ds), "reason": reason}
         st = src.store()
         lesson = TICKET_LESSON[body.ticket]
         latest = st.latest_recall(lesson)
@@ -190,13 +203,18 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
             run_dir = runner.run_agent(TICKETS[body.ticket], body.tool, root, settings.meko_url, settings.meko_api_key,
                                        settings.require_datapack(),
                                        Path(settings.claude_config_dir) if settings.claude_config_dir else None, codex_home)
+        except runner.AgentRunFailed as e:
+            raise HTTPException(502, str(e))
         finally:
             if codex_home is not None:
                 shutil.rmtree(codex_home, ignore_errors=True)
         d = runner.ingest_run(st, run_dir, settings, "post_recall_simulation", settings.search_budget)
-        rerun.sweep(st, latest["recall_id"], settings.yb_dsn, {d["decision_id"]})
+        swept = bool(rerun.sweep(st, latest["recall_id"], settings.yb_dsn, {d["decision_id"]}))
+        reason = None if swept else (f"the run never retrieved {lesson} from Meko, so recall "
+                                     f"No. {latest['recall_id']:03d} had nothing to rerun")
         s = src.snap(fresh=True)
-        return {"mode": "live", "replayed": False, "decisions": [s["decisions"][d["decision_id"]]]}
+        return {"mode": "live", "replayed": False, "decisions": [s["decisions"][d["decision_id"]]], "swept": swept,
+                "reason": reason}
 
     if web_root is not None:
         index = web_root / "index.html"

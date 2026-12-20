@@ -29,8 +29,8 @@ async function readObject(request) {
   }
 }
 
-const TICKETS = new Set(["MAIL-77", "HOOK-61", "AUDIT-88", "AUDIT-94"]);
-const TOOLS = new Set(["claude_code", "codex"]);
+const TICKET_LESSON = { "MAIL-77": "HOOK-58", "HOOK-61": "HOOK-58", "AUDIT-88": "PAGE-9", "AUDIT-94": "PAGE-9" };
+const TOOLS = ["claude_code", "codex"];
 const RECALLS = new Set(["HOOK-58@3", "PAGE-9@2"]);
 const invalid = (detail) => json({ detail }, 422);
 
@@ -40,11 +40,17 @@ function sweepOf(snap, recall) {
   );
 }
 
+function runTargets(recalls, recall) {
+  const latest = Math.max(...recalls.filter((r) => r.lesson_key === recall.lesson_key).map((r) => r.recall_id));
+  if (recall.recall_id !== latest) return [];
+  return Object.entries(TICKET_LESSON).filter(([, lesson]) => lesson === recall.lesson_key).flatMap(([ticket]) => TOOLS.map((tool) => ({ ticket, tool })));
+}
+
 export function reconcile(sweep, cards) {
   const original = new Map(cards.map((c) => [c.decision_id, c.original_verdict]));
   const count = (old, neu) => sweep.filter((r) => r.old_verdict === old && r.new_verdict === neu).length;
-  const board = { recall_holds: count("approve", "hold"), ended_approved: sweep.filter((r) => r.new_verdict === "approve").length, held_at_submission: count("hold", "hold") };
-  board.total = board.recall_holds + board.ended_approved + board.held_at_submission;
+  const board = { recall_holds: count("approve", "hold"), ended_approved: sweep.filter((r) => r.new_verdict === "approve").length, held_at_submission: count("hold", "hold"), rejected_at_submission: sweep.filter((r) => r.new_verdict === "reject").length };
+  board.total = board.recall_holds + board.ended_approved + board.held_at_submission + board.rejected_at_submission;
   const conflicts = sweep.filter((r) => r.old_verdict !== original.get(r.decision_id)).map((r) => r.decision_id).sort();
   const kept = sweep.filter((r) => r.old_verdict === r.new_verdict).length;
   const unchanged = ["approve", "hold", "reject"].filter((v) => count(v, v)).map((v) => `${count(v, v)} ${v} → ${v}`).join(", ");
@@ -79,7 +85,7 @@ export async function handleApi(request, env) {
       const recall = snap.results.recalls.find((x) => x.recall_id === Number(r[1]));
       if (!recall) return json({ detail: "no such recall" }, 404);
       const sweep = sweepOf(snap, recall);
-      return json({ ...recorded, recall, sweep, reconciliation: reconcile(sweep, snap.board.cards) });
+      return json({ ...recorded, recall, sweep, reconciliation: reconcile(sweep, snap.board.cards), run_targets: runTargets(snap.results.recalls, recall) });
     }
   }
 
@@ -99,11 +105,12 @@ export async function handleApi(request, env) {
     if (!body) return invalid("body must be a JSON object");
     const ticket = body.ticket ?? "MAIL-77";
     const tool = body.tool ?? "codex";
-    if (!TICKETS.has(ticket) || !TOOLS.has(tool)) return invalid("unknown ticket or tool");
+    if (!Object.hasOwn(TICKET_LESSON, ticket) || !TOOLS.includes(tool)) return invalid("unknown ticket or tool");
     const decisions = Object.values(snap.decisions).filter(
       (d) => d.card.after_recall && d.card.ticket === ticket && d.card.tool === tool,
     );
-    return json({ ...recorded, replayed: true, decisions });
+    const reason = decisions.length ? null : `the recording holds no ${tool} run on ${ticket} decided after a recall`;
+    return json({ ...recorded, replayed: true, decisions, swept: decisions.length > 0, reason });
   }
 
   return json({ detail: "not found" }, 404);
