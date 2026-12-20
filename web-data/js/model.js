@@ -2,15 +2,13 @@ import { parseTime, pct } from "./fmt.js";
 
 const byTime = (key) => (a, b) => (parseTime(key(a))?.getTime() ?? 0) - (parseTime(key(b))?.getTime() ?? 0) || String(a.decision_id ?? "").localeCompare(String(b.decision_id ?? ""));
 
-export const recallKey = (r) => `${r.lesson_key}@${r.version}`;
-
 export function latestRecalls(results) {
   const latest = new Map();
   for (const r of results.recalls) {
     const cur = latest.get(r.lesson_key);
     if (!cur || r.recall_id > cur.recall_id) latest.set(r.lesson_key, r);
   }
-  return [...latest.values()].filter((r) => r.sweep.verified_on_database).sort((a, b) => a.recall_id - b.recall_id);
+  return [...latest.values()].sort((a, b) => a.recall_id - b.recall_id);
 }
 
 export const recallChain = (results, lessonKey) =>
@@ -33,7 +31,8 @@ export function partition(board, sweep) {
     rows,
     held: rows.filter(recallHeld).sort(sortCard),
     spared: rows.filter((r) => r.new_verdict === "approve").sort((a, b) => a.card.ticket.localeCompare(b.card.ticket) || sortCard(a, b)),
-    heldAtApproval: rows.filter((r) => r.old_verdict === "hold" && r.new_verdict === "hold"),
+    heldAtApproval: rows.filter((r) => r.new_verdict === "hold" && !recallHeld(r)),
+    rejected: rows.filter((r) => r.new_verdict === "reject"),
   };
 }
 
@@ -130,8 +129,8 @@ export function firstHold(detail) {
 }
 
 export function tallyOf(part) {
-  const t = { hold: part.held.length, kept: part.spared.length, submit: part.heldAtApproval.length };
-  return { ...t, total: t.hold + t.kept + t.submit };
+  const t = { hold: part.held.length, kept: part.spared.length, submit: part.heldAtApproval.length, reject: part.rejected.length };
+  return { ...t, total: t.hold + t.kept + t.submit + t.reject };
 }
 
 export const OUTCOME = {
@@ -145,13 +144,14 @@ export function versionOfHash(chain, hash) {
   return i < 0 ? null : chain[0].version - 1 + i;
 }
 
-const LEDGER_ORDER = ["hold", "late", "pass", "na", "submit"];
+const LEDGER_ORDER = ["hold", "late", "pass", "na", "submit", "reject"];
 
 export function ledgerOf(ctx, rows) {
   const fixId = ctx.fix?.card.decision_id;
   const kind = (r) => {
     if (recallHeld(r)) return r.card.after_recall ? "late" : "hold";
-    if (r.new_verdict !== "approve") return "submit";
+    if (r.new_verdict === "hold") return "submit";
+    if (r.new_verdict === "reject") return "reject";
     return r.outcome === "pass" ? "pass" : "na";
   };
   const sort = byTime((r) => r.card.decided_at);

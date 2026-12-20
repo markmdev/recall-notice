@@ -5,9 +5,10 @@ import { readFileSync } from "node:fs";
 import { OUTCOME, boardPath, comparisonOf, guardedClaim, latestRecalls, ledgerOf, lessonSeen, makeCtx, outcomeSplit, partition, recallChain, relayCollision, scanDepth, tallyOf, verificationFor } from "../web-data/js/model.js";
 import { heldTag, notice, reasonText, recallTab, renderBoard, tallyBlock } from "../web-data/js/board.js";
 import { compareHTML } from "../web-data/js/compare.js";
-import { num } from "../web-data/js/fmt.js";
+import { num, parseTime } from "../web-data/js/fmt.js";
 import { drawerHTML } from "../web-data/js/drawer.js";
 import { renderResults } from "../web-data/js/results.js";
+import { freshLedger, knowledgeOnly, ledgerWith, rejectedRun } from "./fixtures.mjs";
 
 const snap = JSON.parse(await readFile(new URL("../web-data/snapshot.json", import.meta.url), "utf8"));
 const details = new Map(Object.entries(snap.decisions));
@@ -34,8 +35,8 @@ test("verified-fix and failed receipts draw a batch-count schematic with no elap
 });
 
 const EXPECT = {
-  "HOOK-58": { hold: 6, kept: 21, submit: 1, total: 28 },
-  "PAGE-9": { hold: 8, kept: 2, submit: 0, total: 10 },
+  "HOOK-58": { hold: 6, kept: 21, submit: 1, reject: 0, total: 28 },
+  "PAGE-9": { hold: 8, kept: 2, submit: 0, reject: 0, total: 10 },
 };
 
 for (const [key, want] of Object.entries(EXPECT)) {
@@ -243,7 +244,7 @@ test("board and results copy claims approvals, not shipped releases, with real d
 test("partition still covers every sweep row exactly once", () => {
   for (const r of recalls) {
     const p = partition(snap.board, sweepOf(r));
-    assert.equal(p.held.length + p.spared.length + p.heldAtApproval.length, p.rows.length);
+    assert.equal(p.held.length + p.spared.length + p.heldAtApproval.length + p.rejected.length, p.rows.length);
   }
 });
 
@@ -267,7 +268,7 @@ test("results disclose the stale rank-0 replay, the window share and both baseli
 });
 
 const kinds = (groups) => Object.fromEntries(groups.map((g) => [g.kind, g.rows.length]));
-const cells = (svg) => Object.fromEntries(["hold", "late", "pass", "na", "submit"].map((k) => [k, (svg.match(new RegExp(`class="c ${k}\\b`, "g")) || []).length]).filter(([, n]) => n));
+const cells = (svg) => Object.fromEntries(["hold", "late", "pass", "na", "submit", "reject"].map((k) => [k, (svg.match(new RegExp(`class="c ${k}\\b`, "g")) || []).length]).filter(([, n]) => n));
 
 test("the HOOK-58 ledger draws four first holds, two later holds, and keeps passed reruns apart from untested decisions", () => {
   const ctx = ctxOf("HOOK-58");
@@ -279,6 +280,7 @@ test("the HOOK-58 ledger draws four first holds, two later holds, and keeps pass
   assert.deepEqual(cells(svg), kinds(groups));
   assert.equal((svg.match(/class="c pass fix"/g) || []).length, 1);
   assert.match(svg, /class="arc"/);
+  assert.ok(!svg.includes("--i") && !svg.includes("style="), "ledger cells carry no stagger index");
   const legend = text(/<p class="sum"[\s\S]*?<\/p>/.exec(html)[0]).trim();
   assert.equal(legend, "4 first holds + 2 held after No. 001 · 9 passed the rerun + 12 no applicable test · 1 held at submit = 28 decisions in the No. 002 sweep .");
   const page = ctxOf("PAGE-9");
@@ -371,7 +373,7 @@ test("each of the 14 held receipts opens a comparison of itself: its own run, SQ
   const fourth = text(compareHTML(hook, "codexmeko_t2_2"));
   assert.ok(fourth.includes("200 of 600 sends duplicated") && fourth.includes("verification #26") && !fourth.includes("300 of 600"));
   const slip = text(compareHTML(hook, "d3_postorig_codex"));
-  for (const s of ["the corrected lesson, ignored and then followed", "Codex read the corrected HOOK-58 v2 after recall No. 001, still submitted the old claim on MAIL-77 and was approved. No. 002 reran it and held it.", "Read the corrected HOOK-58 v2 f6eec264 at rank 0 in Meko after No. 001", "verification #40", "read by the failed decision · read by the spared agent"]) assert.ok(slip.includes(s), `slip comparison missing: ${s}`);
+  for (const s of ["Same corrected lesson, different outcomes.", "Codex read the corrected HOOK-58 v2 after recall No. 001, still submitted the old claim on MAIL-77 and was approved. No. 002 reran it and held it.", "Read the corrected HOOK-58 v2 f6eec264 at rank 0 in Meko after No. 001", "verification #40", "read by the failed decision · read by the spared agent"]) assert.ok(slip.includes(s), `slip comparison missing: ${s}`);
   assert.equal(comparisonOf(hook, "d3_postorig_claude"), null, "an approved decision has no hold comparison");
 });
 
@@ -525,4 +527,137 @@ test("every displayed SQL block is the stored decision's SQL, character for char
       assert.equal(submitted, stored(r.decision_id), `${r.decision_id} submitted SQL`);
     }
   }
+});
+
+const REJECTED = "audit-94-claude_code-20261220T104827-b2bc";
+const FRESH_AUDIT_94 = ["audit-94-claude_code-20261207T131415-d1a5", "audit-94-codex-20261207T131415-47ff"];
+const rejected = rejectedRun(snap, { like: "audit-94-claude_code-20261207T131415-d1a5", id: REJECTED, decidedAt: "2026-12-20T10:48:27.000000+00:00" });
+const sweepIn = (s, r) => Object.values(s.decisions).flatMap((d) => d.reruns.filter((x) => x.recall_id === r.recall_id).map((x) => ({ decision_id: d.card.decision_id, ...x })));
+
+function ctxIn(s, key) {
+  const recall = latestRecalls(s.results).find((r) => r.lesson_key === key);
+  return makeCtx({ results: s.results, board: s.board, sweep: sweepIn(s, recall), details: new Map(Object.entries(s.decisions)), recall });
+}
+
+function resultsIn(s) {
+  const rs = latestRecalls(s.results);
+  const ds = new Map(Object.entries(s.decisions));
+  const ctxs = rs.map((r) => makeCtx({ results: s.results, board: s.board, sweep: sweepIn(s, r), details: ds, recall: r }));
+  return renderResults({ results: s.results, board: s.board, details: ds, recalls: rs, sweeps: new Map(ctxs.map((c) => [c.recall.recall_id, c.part.rows])) });
+}
+
+test("a rejected decision's receipt says rejected, never approved", () => {
+  const ctx = ctxIn(ledgerWith(snap, rejected), "PAGE-9");
+  const html = drawerHTML(rejected, ctx);
+  const t = text(html);
+  assert.match(html, /<div class="state">Rejected<\/div>/);
+  for (const bad of ["Approved", "submitted SQL that passes", "nded approved", "stays approved", "Copy this SQL"]) assert.ok(!t.includes(bad), `a rejected receipt says “${bad}”`);
+  assert.ok(t.includes("Stored receipt: reject → reject."));
+  assert.ok(t.includes("No applicable test · rejected at submission"));
+  const plain = text(/<p class="plain">([\s\S]*?)<\/p>/.exec(html)[1]);
+  assert.match(plain, /rejected the moment it was submitted/);
+  assert.doesNotMatch(plain, PLAIN_JARGON);
+  assert.equal(comparisonOf(ctx, REJECTED), null);
+});
+
+test("a rejection is counted once, apart from submission holds, and the sweep total adds up", () => {
+  const ctx = ctxIn(ledgerWith(snap, rejected), "PAGE-9");
+  assert.deepEqual(tallyOf(ctx.part), { hold: 8, kept: 2, submit: 0, reject: 1, total: 11 });
+  assert.deepEqual([ctx.part.rejected.map((r) => r.decision_id), ctx.part.heldAtApproval.length], [[REJECTED], 0]);
+  assert.deepEqual(kinds(ledgerOf(ctx, ctx.part.rows)), { hold: 8, pass: 2, reject: 1 });
+  const html = tallyBlock(ctx);
+  assert.match(html, /data-total="11"/);
+  assert.match(html, /<b data-count="reject">1<\/b>/);
+  assert.deepEqual(cells(/<svg class="lg" [\s\S]*?<\/svg>/.exec(html)[0]), { hold: 8, pass: 2, reject: 1 });
+  assert.equal(text(/<p class="sum"[\s\S]*?<\/p>/.exec(html)[0]).trim(), "8 first holds · 2 passed the rerun · 1 rejected at submit = 11 decisions in the No. 003 sweep .");
+  const board = renderBoard(ctx);
+  assert.match(board, new RegExp(`class="mtag rej after" data-card="${REJECTED}" aria-label="AUDIT-94, Claude Code, rejected at submission, decided after a recall: open trace"`));
+  assert.ok(!/class="mtag grey/.test(board) && !text(board).includes("held at submission"));
+  assert.ok(text(board).includes("1 was rejected at submission."));
+
+  const holds = ctx.part.held.map((r) => r.decision_id);
+  const small = ctxIn(ledgerWith(snap, rejected, { without: [...holds.slice(1), ...FRESH_AUDIT_94] }), "PAGE-9");
+  assert.deepEqual(tallyOf(small.part), { hold: 1, kept: 0, submit: 0, reject: 1, total: 2 });
+  assert.equal(text(/<p class="sum"[\s\S]*?<\/p>/.exec(tallyBlock(small))[0]).trim(), "1 first hold · 1 rejected at submit = 2 decisions in the No. 003 sweep .");
+
+  const hook = ctxOf("HOOK-58");
+  assert.deepEqual([hook.part.heldAtApproval.map((r) => r.decision_id), hook.part.rejected.length], [["d3_postorig2_claude"], 0]);
+});
+
+test("the results report labels a rejected run rejected and states a scan range only when a scan was measured", () => {
+  const rowOf = (html) => text(new RegExp(`<tr[^>]*>(?:(?!</tr>)[\\s\\S])*open=${REJECTED}[\\s\\S]*?</tr>`).exec(html)[0]);
+  const alone = resultsIn(ledgerWith(snap, rejected, { without: FRESH_AUDIT_94 }));
+  const t = text(alone);
+  assert.doesNotMatch(t, /∞|Infinity|NaN|undefined|at depth —/);
+  assert.ok(!t.includes("submitted a bounded seek"), "no measured scan, so no bounded-seek claim");
+  assert.ok(t.includes("No fresh run here has a measured scan."));
+  assert.match(rowOf(alone), /AUDIT-94 · Claude Code[\s\S]*not rerun: submitted SQL does not page audit_events\s+rejected\s*$/);
+  assert.doesNotMatch(rowOf(alone), /held at submit|approve/);
+
+  const mixed = text(resultsIn(ledgerWith(snap, rejected)));
+  assert.ok(mixed.includes("Fresh runs read PAGE-9 v2 and submitted a bounded seek: 500–501 rows scanned at depth 50,000. 1 run had no measured scan."));
+  assert.doesNotMatch(mixed, /∞|Infinity|NaN|undefined/);
+  assert.ok(mixed.includes("1 rejected at submission"));
+});
+
+test("a decision matched only through knowledge chunks keeps its receipt, tag and comparison, with no memory version or rank", () => {
+  const id = "d3_postorig2_codex";
+  const kb = knowledgeOnly(snap.decisions[id], "HOOK-58");
+  const s = structuredClone(snap);
+  s.decisions[id] = kb;
+  s.board.cards = s.board.cards.map((c) => (c.decision_id === id ? kb.card : c));
+  const ctx = ctxIn(s, "HOOK-58");
+  assert.deepEqual([lessonSeen(kb, ctx).memory, lessonSeen(kb, ctx).kb.item_id.slice(0, 8)], [null, "3eb0df4b"]);
+  const receipt = drawerHTML(kb, ctx);
+  const cmp = compareHTML(ctx, id);
+  const board = renderBoard(ctx);
+  for (const [name, html] of Object.entries({ receipt, cmp, board })) assert.doesNotMatch(text(html), /undefined|vnull|null|NaN/, name);
+  assert.ok(!text(receipt).includes("read the corrected lesson"), "a knowledge-only read is not a corrected-memory read");
+  assert.ok(text(receipt).includes("retrieved HOOK-58 as knowledge chunk 3eb0df4b"));
+  assert.ok(text(receipt).includes("no memory row"));
+  const fail = /<li class="cp fail">[\s\S]*?<\/li>/.exec(cmp)[0];
+  const t = text(fail);
+  const v = verificationFor(kb, ctx.recall.recall_id);
+  assert.ok(t.includes("knowledge chunk 3eb0df4b at rank 0, rerank 0.968"), t);
+  assert.ok(t.includes("no memory row, so the memory version and rank are not recorded"), t);
+  assert.doesNotMatch(t, /HOOK-58 v\d|Read the corrected/);
+  assert.ok(t.includes(`verification #${v.verification_id}`) && t.includes(measureOf(v)));
+  assert.deepEqual(pres(fail), [kb.candidate_sql.replace(/\s+$/, "")]);
+  assert.match(cmp, /The failed decision’s memory version is not recorded; the spared agent read v2\./);
+  const tag = text(heldTag(ctx.part.held.find((r) => r.decision_id === id), kb, ctx));
+  assert.ok(tag.includes("3eb0df4b") && tag.includes("rerank 0.968"), tag);
+
+  const fixId = ctx.fix.card.decision_id;
+  const both = structuredClone(s);
+  both.decisions[fixId] = knowledgeOnly(snap.decisions[fixId], "HOOK-58");
+  const sparedToo = text(compareHTML(ctxIn(both, "HOOK-58"), "MAIL-77"));
+  assert.doesNotMatch(sparedToo, /undefined|vnull|null|NaN/);
+  assert.ok(sparedToo.includes("Spared agent’s read: no memory row; knowledge chunk"));
+});
+
+test("a late hold's comparison makes no claim about which run came first", () => {
+  const hook = ctxOf("HOOK-58");
+  for (const id of ["d3_postorig_codex", "d3_postorig2_codex"]) {
+    const html = compareHTML(hook, id);
+    assert.match(html, /<h2>MAIL-77: <span>Same corrected lesson, different outcomes\.<\/span><\/h2>/);
+    assert.doesNotMatch(text(html), /ignored and then followed|A later /);
+  }
+  const cmp = comparisonOf(hook, "d3_postorig2_codex");
+  assert.ok(parseTime(cmp.failing.card.decided_at) > parseTime(cmp.spared.card.decided_at), "this hold was decided after the passing example it is compared with");
+  assert.match(compareHTML(hook, "meko_t2_1"), /<h2>MAIL-77: <span>the same lesson, before and after its recall\.<\/span><\/h2>/);
+});
+
+test("a fresh ledger with an issued recall and no receipts shows the recall, an honest empty sweep and no broken numbers", () => {
+  const f = freshLedger(snap, "PAGE-9");
+  const rs = latestRecalls(f.results);
+  assert.deepEqual(rs.map((r) => [r.recall_id, r.sweep.verified_on_database]), [[1, false]]);
+  const ctx = makeCtx({ results: f.results, board: f.board, sweep: [], details: new Map(), recall: rs[0], targets: [{ ticket: "AUDIT-88", tool: "codex" }] });
+  assert.deepEqual(tallyOf(ctx.part), { hold: 0, kept: 0, submit: 0, reject: 0, total: 0 });
+  const t = text(renderBoard(ctx));
+  assert.ok(t.includes("PAGE-9 recalled:") && t.includes("No. 001"));
+  assert.ok(t.includes("No decision has retrieved PAGE-9 yet"), t);
+  assert.doesNotMatch(t, /NaN|undefined|Infinity|null|0 approved decisions from|already approved/);
+  const report = text(renderResults({ results: f.results, board: f.board, details: new Map(), recalls: rs, sweeps: new Map([[1, []]]) }));
+  assert.ok(report.includes("1 recall in AMP · 0 verified on YugabyteDB"), "an unswept recall is not counted as verified");
+  assert.doesNotMatch(report, /NaN|undefined|Infinity/);
 });

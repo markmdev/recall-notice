@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import worker from "./index.js";
+import worker, { reconcile } from "./index.js";
 
 const snapText = await readFile(new URL("../web-data/snapshot.json", import.meta.url), "utf8");
 const snap = JSON.parse(snapText);
@@ -112,4 +112,14 @@ test("the Worker honours the shared API contract", async () => {
 test("the Worker's sweep note matches FastAPI's word for word", async () => {
   const r = await (await get("/api/recalls/2")).json();
   for (const x of ["summary kept (20)", "19 approve → approve, 1 hold → hold", "21 ended approved", "reject → approve", "d3_pre_codex, d3_presilent_codex"]) assert.ok(r.reconciliation.note.includes(x), x);
+});
+
+test("the Worker's reconciliation counts a rejection once and its total is every receipt, as FastAPI's does", () => {
+  const sweep = [
+    { decision_id: "a", old_verdict: "approve", new_verdict: "hold" },
+    { decision_id: "b", old_verdict: "reject", new_verdict: "reject" },
+    { decision_id: "c", old_verdict: "hold", new_verdict: "hold" },
+  ];
+  const cards = [["a", "approve"], ["b", "reject"], ["c", "hold"]].map(([decision_id, original_verdict]) => ({ decision_id, original_verdict }));
+  assert.deepEqual(reconcile(sweep, cards).board, { recall_holds: 1, ended_approved: 0, held_at_submission: 1, rejected_at_submission: 1, total: 3 });
 });

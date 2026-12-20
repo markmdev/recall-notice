@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import worker from "../worker/index.js";
 import { parseTime, utc } from "../web-data/js/fmt.js";
-import { latestRecalls, partition, recallKey } from "../web-data/js/model.js";
+import { latestRecalls, partition } from "../web-data/js/model.js";
+import { freshLedger } from "./fixtures.mjs";
 
 const snapText = await readFile(new URL("../web-data/snapshot.json", import.meta.url), "utf8");
 const snap = JSON.parse(snapText);
 const env = { ASSETS: { fetch: async () => new Response(snapText) } };
+const recallKey = (r) => `${r.lesson_key}@${r.version}`;
 
 test("ledger timestamps parse as UTC whether or not they carry an offset or microseconds", () => {
   assert.equal(parseTime("2026-12-07T13:00:04.123456").toISOString(), "2026-12-07T13:00:04.123Z");
@@ -31,3 +33,13 @@ for (const recall of latestRecalls(snap.results)) {
     assert.equal(ids.length, sweep.length, "every swept decision is on the board at once");
   });
 }
+
+test("the board lists each lesson's latest recall, whether or not its sweep has receipts yet", () => {
+  assert.deepEqual(latestRecalls(snap.results).map((r) => r.recall_id), [2, 3]);
+  const fresh = freshLedger(snap, "PAGE-9");
+  assert.deepEqual(latestRecalls(fresh.results).map((r) => [r.lesson_key, r.sweep.retrieved]), [["PAGE-9", 0]]);
+});
+
+test("the page model exports nothing that only a test uses", async () => {
+  assert.equal("recallKey" in (await import("../web-data/js/model.js")), false);
+});

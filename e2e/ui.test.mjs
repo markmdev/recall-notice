@@ -10,6 +10,14 @@ const DECK = "When shared agent advice turns out wrong, Recall Notice reopens ev
 const HOLDS = { "HOOK-58": 6, "PAGE-9": 8 };
 const squash = (s) => s.replace(/\s+/g, " ").trim();
 const decision = async (id) => (await fetch(`${BASE}/api/decisions/${encodeURIComponent(id)}`)).json();
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const two = (n) => String(n).padStart(2, "0");
+const stamp = (iso) => {
+  const d = new Date(iso);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} · ${two(d.getUTCHours())}:${two(d.getUTCMinutes())}:${two(d.getUTCSeconds())} UTC`;
+};
+const TOOLS = { claude_code: "Claude Code", codex: "Codex" };
+const STATE = { approve: /^approved$/i, hold: /^hold$/i, reject: /^rejected$/i };
 const tally = (page) => page.evaluate(() => ["hold", "kept", "submit"].map((k) => Number(document.querySelector(`#board [data-count="${k}"]`)?.textContent ?? 0)).concat(Number(document.querySelector("#board .tally").dataset.total)));
 
 async function closeDrawer(page) {
@@ -117,6 +125,7 @@ for (const name of Object.keys(VIEWPORTS)) {
           const fail = drawer.locator(".cmp > .cp.fail");
           const panel = squash(await fail.innerText());
           assert.match(panel, /this failing decision/i, id);
+          assert.equal(squash(await fail.locator(".cph .who").innerText()), `${TOOLS[stored.card.tool]} · ${stamp(stored.card.decided_at)}`, `${id} shows another decision's time`);
           assert.ok(panel.includes(`verification #${receipt.verification_id}`), `${id} compares verification ${panel.match(/verification #\d+/)}, its receipt is #${receipt.verification_id}`);
           assert.equal(await fail.locator("pre").innerText(), stored.candidate_sql.replace(/\s+$/, ""), `${id} compares another decision's SQL`);
           assert.equal(await fail.locator("button[data-card]").getAttribute("data-card"), id);
@@ -159,10 +168,17 @@ for (const name of Object.keys(VIEWPORTS)) {
       await page.goto(`${BASE}/#hold=d3_postorig_codex`);
       await reload(page);
       await page.waitForFunction(() => document.body.dataset.open === "1");
-      assert.match(await drawer.locator(".chead h2").innerText(), /MAIL-77: the corrected lesson, ignored and then followed\./);
+      assert.match(await drawer.locator(".chead h2").innerText(), /MAIL-77: Same corrected lesson, different outcomes\./);
       assert.match(squash(await drawer.locator(".clede").innerText()), /Codex read the corrected HOOK-58 v2 after recall No\. 001, still submitted the old claim on MAIL-77 and was approved\. No\. 002 reran it and held it\./);
       assert.match(squash(await drawer.locator(".cmp > .cp.fail").innerText()), /Read the corrected HOOK-58 v2 f6eec264 at rank 0 in Meko after No\. 001[\s\S]*verification #40/i);
       assert.match(squash(await drawer.locator(".cmp > .cp.lesson").innerText()), /read by the failed decision · read by the spared agent/i);
+      await page.goto(`${BASE}/#hold=d3_postorig2_codex`);
+      await reload(page);
+      await page.waitForFunction(() => document.body.dataset.open === "1");
+      assert.match(await drawer.locator(".chead h2").innerText(), /MAIL-77: Same corrected lesson, different outcomes\./);
+      assert.doesNotMatch(await drawer.innerText(), /ignored and then followed/i);
+      assert.match(squash(await drawer.locator(".cmp > .cp.fail .cph .who").innerText()), /Codex · 7 Dec · 12:26:10 UTC/);
+      assert.match(squash(await drawer.locator(".cmp > .cp.fix .cph .who").innerText()), /Claude Code · 7 Dec · 12:24:57 UTC/);
       await closeDrawer(page);
       assert.equal(page.url(), `${BASE}/`);
       await settle(page, problems, context);
@@ -188,17 +204,22 @@ for (const name of Object.keys(VIEWPORTS)) {
       const { page, context, problems } = await open(name, "/results");
       await page.locator("#results .sec").first().waitFor();
       const drawer = page.locator("#drawer");
-      const links = await page.locator("#results a.rlink").evaluateAll((els) => els.map((a) => ({ href: a.getAttribute("href"), id: new URL(a.href).searchParams.get("open"), name: a.textContent.replace(/\s+/g, " ").trim() })));
-      assert.equal(links.length, 10);
-      assert.equal(new Set(links.map((l) => l.id)).size, 10);
-      for (const [i, link] of links.entries()) {
-        const stored = await decision(link.id);
-        await page.locator("#results a.rlink").nth(i).click();
+      const cards = (await (await fetch(`${BASE}/api/board`)).json()).cards;
+      const expected = cards.filter((c) => c.after_recall).sort((a, b) => a.ticket.localeCompare(b.ticket) || Date.parse(a.decided_at) - Date.parse(b.decided_at) || a.decision_id.localeCompare(b.decision_id));
+      assert.equal(expected.length, 10);
+      const rows = page.locator("#results tr").filter({ has: page.locator("a.rlink") });
+      const shown = await rows.evaluateAll((trs) => trs.map((tr) => ({ href: tr.querySelector("a.rlink").getAttribute("href"), name: tr.querySelector("a.rlink").textContent.replace(/\s+/g, " ").trim(), decided: tr.querySelector('td[data-label="Decided"]').textContent.replace(/\s+/g, " ").trim() })));
+      assert.deepEqual(shown.map((r) => [r.name, r.decided]), expected.map((c) => [`${c.ticket} · ${TOOLS[c.tool]}`, stamp(c.decided_at)]), "the report's rows are not the after-recall decisions in ticket and time order");
+      for (const [i, card] of expected.entries()) {
+        const link = shown[i];
+        assert.equal(new URL(link.href, BASE).searchParams.get("open"), card.decision_id, `row ${i + 1} (${link.name}, ${link.decided}) links to another decision`);
+        await rows.nth(i).locator("a.rlink").click();
         await page.waitForFunction(() => document.body.dataset.view === "board" && document.body.dataset.open === "1");
-        assert.equal(await page.evaluate(() => location.pathname + location.search), link.href, `${link.id} landed elsewhere`);
-        assert.ok((await drawer.locator(".srcs").innerText()).includes(`Decision ${link.id}`), `${link.name} opened another receipt`);
-        assert.ok((await drawer.locator(".dhead .tk").innerText()).toUpperCase().startsWith(stored.card.ticket), link.id);
-        assert.match(await drawer.locator(".dhead .state").innerText(), stored.card.verdict === "hold" ? /hold/i : /approved/i, link.id);
+        assert.equal(await page.evaluate(() => location.pathname + location.search), link.href, `${card.decision_id} landed elsewhere`);
+        assert.ok((await drawer.locator(".srcs").innerText()).includes(`Decision ${card.decision_id}`), `${link.name} opened another receipt`);
+        assert.ok((await drawer.locator(".dhead .tk").innerText()).toUpperCase().startsWith(card.ticket), card.decision_id);
+        assert.ok(squash(await drawer.locator(".dhead .who").innerText()).includes(`decided ${stamp(card.decided_at)}`), `${card.decision_id} receipt shows another decision time`);
+        assert.match(await drawer.locator(".dhead .state").innerText(), STATE[card.verdict], card.decision_id);
         await page.goBack();
         await page.waitForFunction(() => document.body.dataset.view === "results" && document.body.dataset.open === "0");
       }
@@ -327,7 +348,7 @@ for (const name of Object.keys(VIEWPORTS)) {
             posts.push(route.request().postDataJSON());
             await running;
             ran = true;
-            await route.fulfill({ json: { mode: "live", replayed: false, decisions: [await decision(NEW)] } });
+            await route.fulfill({ json: { mode: "live", replayed: false, decisions: [await decision(NEW)], swept: true, reason: null } });
           });
         },
       });
@@ -565,7 +586,7 @@ for (const name of Object.keys(FOLDS)) {
 }
 
 describe("tag faces and receipt scrollers", () => {
-  for (const width of [390, 1280, 1440]) {
+  for (const width of [320, 390, 1280, 1440]) {
     test(`every hold tag keeps its badge, text and chart inside the tag face at ${width} px`, async () => {
       for (const [key, holds] of Object.entries(HOLDS)) {
         const { page, context, problems } = await open("desktop 1440", `/?recall=${key}`, { viewport: { width, height: 844 }, deviceScaleFactor: 1 });
@@ -575,6 +596,7 @@ describe("tag faces and receipt scrollers", () => {
             const box = face.getBoundingClientRect();
             let bottom = Math.max(-Infinity, ...[...face.querySelectorAll("svg")].map((svg) => svg.getBoundingClientRect().bottom));
             let right = -Infinity;
+            let left = Infinity;
             const walker = document.createTreeWalker(face, NodeFilter.SHOW_TEXT);
             for (let n = walker.nextNode(); n; n = walker.nextNode()) {
               if (!n.textContent.trim()) continue;
@@ -583,9 +605,10 @@ describe("tag faces and receipt scrollers", () => {
               for (const rect of range.getClientRects()) {
                 bottom = Math.max(bottom, rect.bottom);
                 right = Math.max(right, rect.right);
+                left = Math.min(left, rect.left);
               }
             }
-            const over = Math.max(bottom - box.bottom, right - box.right);
+            const over = Math.max(bottom - box.bottom, right - box.right, box.left - left);
             return over > 0.5 ? [`${face.closest(".tag").dataset.card} +${over.toFixed(1)}px`] : [];
           }),
         );

@@ -74,9 +74,10 @@ function labSetup(v, kind) {
 
 const SENDER = { email_outbox: ["email sender", "emails"], webhook_outbox: ["webhook sender", "webhooks"] };
 
-function plainLine(card, detail, ctx, v, receipt, { hold, atSubmit }) {
+function plainLine(card, detail, ctx, v, receipt, { hold, atSubmit, rejected }) {
   const late = card.after_recall;
   const stays = receipt && receipt.old_verdict !== "approve" ? "It ended approved." : "It stays approved.";
+  if (rejected) return `${detail.candidate_sql ? "This change failed its own approval check" : "The agent’s answer had nothing the approval check could run"}, so it was rejected the moment it was submitted. The recall didn’t change that.`;
   if (atSubmit) {
     const blank = /<[^>]+>/.test(detail.candidate_sql || "");
     return `${blank ? "The agent left its lock number as a blank placeholder" : "This change failed its own approval check"}, so it was held the moment it was submitted. The recall didn’t change that.`;
@@ -123,6 +124,14 @@ function chainChips(ctx, seen, corrected) {
 
 const byId = (ctx, id) => ctx.chain.find((r) => r.recall_id === id) || null;
 
+const HEAD = { approve: { state: "Approved", cls: "ok", num: "g" }, hold: { state: "Hold", cls: "hold", num: "y" }, reject: { state: "Rejected", cls: "rej", num: "" } };
+
+function sawLesson(read, L) {
+  if (read.memory) return read.corrected ? `read the corrected lesson at rank ${read.memory.rank}` : `read ${esc(L)} at rank ${read.memory.rank}`;
+  if (read.kb) return `retrieved ${esc(L)} as knowledge chunk ${shortHash(read.kb.item_id)} (chunk rank ${read.kb.rank}), with no memory row in its lineage`;
+  return `matched ${esc(L)} with no memory row or knowledge chunk in its lineage`;
+}
+
 export function drawerHTML(detail, ctx) {
   const card = detail.card;
   const L = ctx.recall.lesson_key;
@@ -133,9 +142,11 @@ export function drawerHTML(detail, ctx) {
   const current = ctx.lesson.memory_hash;
   const tool = toolName(card.tool);
   const flipped = card.flipped_by_recall_id != null;
+  const head = HEAD[card.verdict];
   const hold = card.verdict === "hold";
+  const rejected = card.verdict === "reject";
   const atSubmit = hold && !flipped;
-  const rank = read.memory?.rank;
+  const saw = sawLesson(read, L);
   const around = recallsAround(ctx.chain, card.decided_at);
   const sweptBy = byId(ctx, receipt?.recall_id) || ctx.recall;
   const first = flipped ? firstHold(detail) : null;
@@ -144,20 +155,24 @@ export function drawerHTML(detail, ctx) {
   const conflict = receipt && receipt.old_verdict !== card.original_verdict;
   const afterName = around.before ? recallName(around.before) : null;
 
+  const dated = `${utc(card.decided_at, { seconds: true })}: ${afterName ? `after ${afterName}` : "before any recall"}${around.after ? ` and before ${recallName(around.after)}` : ""}`;
   let sentence;
-  if (flipped && card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>read the corrected lesson at rank ${rank}</b>, then submitted SQL that still depends on the old premise. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
+  if (rejected) sentence = `Rejected at submission, ${dated}. <b>${detail.candidate_sql ? "The approval check did not pass this SQL" : "The answer carried no SQL for the approval check to pass"}</b>, and a recall sweep leaves a rejection as it is. ${recallName(sweptBy)}: ${esc(receipt?.summary || card.headline)}.`;
+  else if (flipped && card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>${saw}</b>, then submitted SQL that still depends on the old premise. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
   else if (flipped) sentence = `${tool} built on <b>“${esc(ctx.lesson.premise)}”</b> That premise is now false. <b>Rerun on YugabyteDB by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
-  else if (atSubmit) sentence = `Held at submission, ${utc(card.decided_at, { seconds: true })}: ${afterName ? `after ${afterName}` : "before any recall"}${around.after ? ` and before ${recallName(around.after)}` : ""}. <b>${esc(receipt?.summary || card.headline)}</b>.`;
-  else if (card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>read the corrected lesson at rank ${rank}</b> and submitted SQL that passes. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
-  else sentence = `${tool} read ${esc(L)} at rank ${rank}, but <b>didn’t build on it</b>. Ended approved.`;
+  else if (atSubmit) sentence = `Held at submission, ${dated}. <b>${esc(receipt?.summary || card.headline)}</b>.`;
+  else if (card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>${saw}</b> and submitted SQL that passes. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
+  else sentence = `${tool} ${saw}, but <b>didn’t build on it</b>. Ended approved.`;
+
+  const source = read.memory || read.kb;
 
   const searchStep = step(null, "", "What the agent read in Meko", `
     <p>Before writing SQL, ${tool}${card.model ? ` (<code>${esc(card.model)}</code>)` : ""} ran ${plural(detail.search_count || read.searches, "context_search", "context_searches")} on the team datapack as <code>${esc(card.agent_id)}</code>. The ledger stores search order, rank and score, not a time per search.</p>
     <dl class="kv">
-      ${read.memory ? `<dt>Query</dt><dd class="q">“${esc(read.memory.query)}”</dd>
-      <dt>Memory</dt><dd><span class="chip">${shortHash(read.memory.item_id)}</span> ${esc(L)} at <b>rank ${rank}</b>, score ${score3(read.memory.score)}</dd>` : ""}
+      ${source ? `<dt>Query</dt><dd class="q">“${esc(source.query)}”</dd>` : ""}
+      <dt>Memory</dt><dd>${read.memory ? `<span class="chip">${shortHash(read.memory.item_id)}</span> ${esc(L)} at <b>rank ${read.memory.rank}</b>, score ${score3(read.memory.score)}` : `no memory row for ${esc(L)} in this decision’s lineage, so no version or rank is recorded`}</dd>
       ${read.kb ? `<dt>Knowledge</dt><dd>chunk <span class="chip">${shortHash(read.kb.item_id)}</span> rank ${read.kb.rank}, rerank <b>${score3(read.kb.score)}</b></dd>` : ""}
-      <dt>Hash seen</dt><dd><span class="chip ${seen === current ? "y" : read.corrected ? "" : "s"}">${shortHash(seen)}</span> ${seen === current ? "the current version" : `${read.corrected ? "corrected, since amended; " : "stale; "}current is <span class="chip y">${shortHash(current)}</span>`}</dd>
+      ${read.memory ? `<dt>Hash seen</dt><dd><span class="chip ${seen === current ? "y" : read.corrected ? "" : "s"}">${shortHash(seen)}</span> ${seen === current ? "the current version" : `${read.corrected ? "corrected, since amended; " : "stale; "}current is <span class="chip y">${shortHash(current)}</span>`}</dd>` : ""}
       <dt>Lesson by</dt><dd><code>${esc(ctx.lesson.author_agent)}</code>, approved by ${esc(ctx.lesson.approved_by || "—")}</dd>
       ${ctx.lesson.artifact_sha256 ? `<dt>Evidence</dt><dd>artifact sha-256 <span class="chip">${shortHash(ctx.lesson.artifact_sha256)}</span></dd>` : ""}
     </dl>`);
@@ -192,7 +207,7 @@ export function drawerHTML(detail, ctx) {
       ${m.trace}${m.nums}
       ${receipt?.usage_reason ? `<p class="s">Usage test: ${esc(usageText(receipt))}.</p>` : ""}`);
   } else {
-    measureStep = step(receipt?.rerun_at, atSubmit ? "y" : "g", `The rerun · ${recallName(sweptBy)}`, `
+    measureStep = step(receipt?.rerun_at, head.num, `The rerun · ${recallName(sweptBy)}`, `
       <p>${esc(receipt ? usageText(receipt) : "No usage recorded.")}</p>
       <dl class="kv"><dt>Relied on premise</dt><dd><span class="chip ${receipt?.relied ? "y" : "g"}">${receipt?.relied ? "yes" : "no"}</span></dd>
       <dt>Database test</dt><dd>${receipt?.outcome === "not_applicable" ? "no applicable test, nothing was rerun: " : ""}${esc(receipt?.summary || "—")}</dd></dl>`);
@@ -217,20 +232,20 @@ export function drawerHTML(detail, ctx) {
   } else {
     const from = receipt?.old_verdict || card.original_verdict;
     const to = receipt?.new_verdict || card.verdict;
-    const outcome = hold ? (atSubmit ? "Still held: it was held at submission." : "The board keeps it on hold.") : "Ended approved.";
+    const outcome = rejected ? "Rejected at submission, and the sweep left it that way." : hold ? (atSubmit ? "Still held: it was held at submission." : "The board keeps it on hold.") : "Ended approved.";
     const swept = receipt && receipt.recall_id === ctx.recall.recall_id;
     const endedApproved = tallyOf(ctx.part).kept;
     const why = receipt?.old_verdict === "reject" && receipt.new_verdict === "approve"
       ? ` One sweep never turns reject into approve, so the old verdict is left over from an earlier run of this sweep, before the decision was re-imported; reruns now overwrite it.${swept && !hold ? ` The board counts it among the ${num(endedApproved)} that ended approved; the recall summary’s kept (${num(ctx.recall.sweep.kept)}) counts only unchanged verdicts, so it leaves this one out.` : ""}`
       : "";
     const clash = conflict ? `<p class="s conflict"><b>Source conflict.</b> This receipt’s old verdict (<b>${esc(receipt.old_verdict)}</b>) differs from the decision row’s original verdict (<b>${esc(card.original_verdict)}</b>). Both are shown as stored.${why}</p>` : "";
-    lastStep = step(receipt?.rerun_at, hold ? "y" : "g", `Verdict after ${recallName(sweptBy)}`, `
+    lastStep = step(receipt?.rerun_at, head.num, `Verdict after ${recallName(sweptBy)}`, `
       <p><b>Stored receipt: ${esc(from)} → ${esc(to)}.</b> ${outcome}</p>${clash}
-      ${!hold ? `<div class="fixrow"><button class="btn go" data-copy="self">${ICON.check}Copy this SQL</button></div>` : ""}`);
+      ${card.verdict === "approve" ? `<div class="fixrow"><button class="btn go" data-copy="self">${ICON.check}Copy this SQL</button></div>` : ""}`);
   }
 
   const ordered = card.after_recall ? [recallStep, searchStep, submitStep, measureStep, lastStep] : [searchStep, submitStep, recallStep, measureStep, lastStep];
-  const headCls = hold ? (atSubmit ? "hold grey" : "hold") : "ok";
+  const headCls = atSubmit ? "hold grey" : head.cls;
   const flagText = afterName ? `Decided after ${afterName}` : "Arrived after the recall";
   const flag = card.after_recall ? `<div class="flag${hold ? "" : " g"}">${esc(flagText)}</div>` : "";
   const earlierHold = firstBy && firstBy.recall_id !== sweptBy.recall_id ? ` · first held ${utc(first.rerun_at, { seconds: true })} by ${recallName(firstBy)}` : "";
@@ -238,13 +253,13 @@ export function drawerHTML(detail, ctx) {
   const cmp = comparisonOf(ctx, card.decision_id);
   const compare = cmp?.exact ? `<a class="cmplink" href="#hold=${encodeURIComponent(card.decision_id)}" data-hold="${esc(card.decision_id)}">Compare this hold with the tested fix${ICON.arrow}</a>` : "";
   return `<div class="dhead ${headCls}${flag ? " flagged" : ""}">${flag}<button class="close" data-close aria-label="Close trace"><svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12"/></svg></button>
-      <div class="state">${hold ? "Hold" : "Approved"}</div>
+      <div class="state">${head.state}</div>
       <div class="tk">${esc(card.ticket)} · ${esc(L)}</div>
       <div class="who"><b>${tool}</b> · decided ${utc(card.decided_at, { seconds: true })}${holdLine}</div>
-      ${outcomeMark(receipt?.outcome, atSubmit ? " · held at submission" : "")}
+      ${outcomeMark(receipt?.outcome, atSubmit ? " · held at submission" : rejected ? " · rejected at submission" : "")}
     </div>
     <div class="dscroll">
-      <p class="plain"><b>Plain English:</b> ${plainLine(card, detail, ctx, v, receipt, { hold, atSubmit })}</p><p class="onesent">${sentence}</p>${compare}
+      <p class="plain"><b>Plain English:</b> ${plainLine(card, detail, ctx, v, receipt, { hold, atSubmit, rejected })}</p><p class="onesent">${sentence}</p>${compare}
       <p class="timer">The whole decision in five steps. Times are UTC and come from stored rows; Meko searches carry no time of their own.</p>
       <ol class="steps">${ordered.map((s, i) => s.html(i + 1)).join("")}</ol>
       <p class="srcs">Decision <code>${esc(card.decision_id)}</code> · runner session <code>${esc(detail.runner_session_id)}</code>${detail.meko_conversation_id ? ` · Meko conversation <code>${shortHash(detail.meko_conversation_id)}</code>` : ""} · ${plural(detail.lineage.length, "lineage row")} in AMP <code>recall.lineage</code>${v ? ` · verification #${v.verification_id} in <code>recall.verifications</code>` : ""}${receipt ? ` · receipt in <code>recall.reruns</code>` : ""}.</p>

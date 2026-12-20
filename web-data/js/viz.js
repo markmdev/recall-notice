@@ -71,14 +71,15 @@ export function scanSVG(s, { big = false } = {}) {
 
 const CELL = { w: 14, h: 19, gap: 3, group: 9, top: 13 };
 
-function cell(kind, x, y, { i = 0, fix = false } = {}) {
+function cell(kind, x, y, { fix = false } = {}) {
   const { w, h } = CELL;
   const body = `M${x + 3},${y}h${w - 6}l3,3v${h - 3}h${-w}v${-(h - 3)}z`;
-  let s = `<path class="c ${kind}${fix ? " fix" : ""}"${kind === "hold" ? ` style="--i:${i}"` : ""} d="${body}"/>`;
+  let s = `<path class="c ${kind}${fix ? " fix" : ""}" d="${body}"/>`;
   if (kind === "late") s += `<path class="cap" d="M${x + 3},${y}h${w - 6}l3,3v3h${-w}v-3z"/>`;
   if (kind === "pass") s += `<path class="tick" d="M${x + 3.6},${y + 11.2}l2.6,2.6l4.4,-5.2"/>`;
   if (kind === "na") s += `<path class="dash" d="M${x + 4},${y + 11}h6"/>`;
   if (kind === "submit") s += `<path class="bang" d="M${x + 7},${y + 7}v5M${x + 7},${y + 14.4}v.6"/>`;
+  if (kind === "reject") s += `<path class="no" d="M${x + 4.2},${y + 8.2}l5.6,5.6M${x + 9.8},${y + 8.2}l-5.6,5.6"/>`;
   return s;
 }
 
@@ -93,9 +94,9 @@ export function ledgerSVG(groups, { fixId = null, label = "" } = {}) {
   let from = null;
   let to = null;
   for (const g of groups) {
-    g.rows.forEach((r, i) => {
+    g.rows.forEach((r) => {
       const fix = r.decision_id === fixId;
-      out += cell(g.kind, x, top, { i, fix });
+      out += cell(g.kind, x, top, { fix });
       if (g.kind === "hold" && from == null) from = x + w / 2;
       if (fix) to = x + w / 2;
       x += w + gap;
@@ -114,7 +115,8 @@ export function versionTrackSVG(versions, { failed, fixed }) {
   const xs = versions.map((_, i) => (versions.length === 1 ? W / 2 : pad + (i * (W - pad * 2)) / (versions.length - 1)));
   const anchor = (i) => (i === 0 ? "start" : i === versions.length - 1 ? "end" : "middle");
   const edge = (i) => (i === 0 ? xs[i] - 6 : i === versions.length - 1 ? xs[i] + 6 : xs[i]);
-  let s = `<svg class="vt" viewBox="0 0 ${W} 92" role="img" aria-label="One memory id, ${versions.length} versions: ${versions.map((v) => `v${v.version} ${v.hash}`).join(", ")}. The failed decision read v${failed}; the spared agent read v${fixed}.">`;
+  const reads = `${failed == null ? "The failed decision’s memory version is not recorded" : `The failed decision read v${failed}`}; ${fixed == null ? "the spared agent’s is not recorded" : `the spared agent read v${fixed}`}.`;
+  let s = `<svg class="vt" viewBox="0 0 ${W} 92" role="img" aria-label="One memory id, ${versions.length} versions: ${versions.map((v) => `v${v.version} ${v.hash}`).join(", ")}. ${reads}">`;
   s += `<line class="vl" x1="${xs[0]}" x2="${xs.at(-1)}" y1="${y}" y2="${y}"/>`;
   versions.forEach((v, i) => {
     if (i) s += `<text class="vr" x="${(xs[i - 1] + xs[i]) / 2}" y="${y + 13}" text-anchor="middle">${v.recall}</text>`;

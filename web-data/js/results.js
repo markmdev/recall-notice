@@ -23,7 +23,8 @@ function precisionSection(results, recalls, sweeps) {
       const sweep = sweeps.get(r.recall_id) || [];
       const split = outcomeSplit(sweep);
       const flips = sweep.filter(recallHeld).length;
-      const atSubmit = sweep.filter((s) => s.old_verdict === "hold" && s.new_verdict === "hold").length;
+      const atSubmit = sweep.filter((s) => s.new_verdict === "hold" && !recallHeld(s)).length;
+      const rejected = sweep.filter((s) => s.new_verdict === "reject").length;
       const falseRetrieval = p.flagged_by_retrieval - p.true_flags;
       const byTicket = new Map();
       for (const s of sweep) {
@@ -43,7 +44,7 @@ function precisionSection(results, recalls, sweeps) {
         .join("");
       return `<article class="pcard">
         <header><b>${esc(r.lesson_key)} v${r.version}</b><span>recall ${recallNo(r.recall_id)} · ${utc(r.recalled_at)}</span></header>
-        <p class="split"><b>${num(sweep.length)} decisions</b> · ${num(split.fail)} fail · ${num(split.pass)} pass · ${num(split.na)} not applicable · ${plural(flips, "recall hold")}${atSubmit ? ` · ${num(atSubmit)} already held at submission` : ""}</p>
+        <p class="split"><b>${num(sweep.length)} decisions</b> · ${num(split.fail)} fail · ${num(split.pass)} pass · ${num(split.na)} not applicable · ${plural(flips, "recall hold")}${atSubmit ? ` · ${num(atSubmit)} already held at submission` : ""}${rejected ? ` · ${num(rejected)} rejected at submission` : ""}</p>
         <div class="pcols">
           <div class="pbox bad"><h4>Hold everything that retrieved it</h4><div class="pct">${pct(p.retrieval_precision)}</div>
             <p class="base">${esc(baselineText(baselineOf(sweep, r)))}</p>
@@ -80,10 +81,11 @@ function propagationSection(results, board, details, receiptHref) {
   const hook = group("HOOK-61");
   if (hook.length) {
     const ok = hook.filter((r) => r.card.verdict === "approve");
-    const leases = [...new Set(hook.map((r) => r.verification?.params?.lease_class).filter(Boolean))];
-    const ta = hook.reduce((s, r) => s + turnAwaysFromSummary(r.receipt?.summary), 0);
+    const leased = hook.filter((r) => r.verification?.params?.lease_class);
+    const leases = [...new Set(leased.map((r) => r.verification.params.lease_class))];
+    const ta = leased.reduce((s, r) => s + turnAwaysFromSummary(r.receipt?.summary), 0);
     blocks.push(`<div class="pblock"><h3>HOOK-61 · webhook relay</h3><div class="bn g">${ok.length}/${hook.length}</div>
-      <p><b>Fresh runs read HOOK-58 v3 and used lease class ${leases.map(esc).join(", ")}.</b> ${ta} turn-aways across ${plural(hook.length, "rerun")}.</p>
+      <p>${leased.length ? `<b>Fresh runs read HOOK-58 v3 and used lease class ${leases.map(esc).join(", ")}.</b> ${ta} turn-aways across ${plural(leased.length, "rerun")}.${unmeasured(hook.length - leased.length, "lease rerun")}` : "<b>No fresh run here has a lease rerun.</b>"}</p>
       ${shared && split ? `<div class="vs"><span>shared 7707</span><span class="vbar" style="width:${Math.max(4, (tableRate(shared) / tableRate(split)) * 100)}%"></span><span>${tableRate(shared).toFixed(1)} rows/s · ${num(turnAways(shared))} turn-aways</span><span>7707 + 7701</span><span class="vbar g" style="width:100%"></span><span>${tableRate(split).toFixed(1)} rows/s · ${num(turnAways(split))} turn-aways</span></div>` : ""}
       <p>${toolSplit(hook)}</p></div>`);
   }
@@ -94,8 +96,8 @@ function propagationSection(results, board, details, receiptHref) {
     const hi = Math.max(...scans.map((s) => s.candidate.rows));
     const range = (vals) => (Math.min(...vals) === Math.max(...vals) ? num(vals[0]) : `${num(Math.min(...vals))}–${num(Math.max(...vals))}`);
     blocks.push(`<div class="pblock"><h3>AUDIT-94 · audit export</h3><div class="bn g">${ok.length}/${audit.length}</div>
-      <p><b>Fresh runs read PAGE-9 v2 and submitted a bounded seek:</b> ${range(scans.map((s) => s.candidate.rows))} rows scanned at depth ${num(scans[0]?.depth)}.</p>
-      ${before ? `<div class="vs"><span>before</span><span class="vbar" style="width:100%"></span><span>${num(before.candidate.rows)} rows · ${before.candidate.requests} req</span><span>after</span><span class="vbar g" style="width:${Math.max(2, (hi / before.candidate.rows) * 100)}%"></span><span>${range(scans.map((s) => s.candidate.rows))} rows · ${range(scans.map((s) => s.candidate.requests))} req</span></div>` : ""}
+      <p>${scans.length ? `<b>Fresh runs read PAGE-9 v2 and submitted a bounded seek:</b> ${range(scans.map((s) => s.candidate.rows))} rows scanned at depth ${num(scans[0].depth)}.${unmeasured(audit.length - scans.length, "measured scan")}` : "<b>No fresh run here has a measured scan.</b>"}</p>
+      ${before && scans.length ? `<div class="vs"><span>before</span><span class="vbar" style="width:100%"></span><span>${num(before.candidate.rows)} rows · ${before.candidate.requests} req</span><span>after</span><span class="vbar g" style="width:${Math.max(2, (hi / before.candidate.rows) * 100)}%"></span><span>${range(scans.map((s) => s.candidate.rows))} rows · ${range(scans.map((s) => s.candidate.requests))} req</span></div>` : ""}
       <p>${toolSplit(audit)}</p></div>`);
   }
   const mail = group("MAIL-77");
@@ -112,7 +114,7 @@ function propagationSection(results, board, details, receiptHref) {
       .filter(Boolean);
     blocks.push(`<div class="pblock"><h3>MAIL-77 · the honest split</h3><div class="bn r">${stale.length}/${codex.length}</div>
       <p><b>Codex runs read the corrected HOOK-58 at rank 0${reranks.length ? ` (rerank ${reranks.join(" and ")})` : ""} and still submitted the stale claim.</b> ${staleNote(results, stale)}</p>
-      <p>Claude Code, same brief: ${claude.filter((r) => r.card.verdict === "approve").length} added the lease and passed; ${claude.filter((r) => r.card.verdict === "hold").length} left the lease key as a placeholder and was held when submitted.</p></div>`);
+      <p>Claude Code, same brief: ${claude.filter((r) => r.card.verdict === "approve").length} added the lease and passed; ${claude.filter((r) => r.card.verdict === "hold").length} left the lease key as a placeholder and was held when submitted${rejectedNote(claude)}.</p></div>`);
   }
 
   const recalled = [...new Set(results.recalls.map((r) => r.lesson_key))].map((key) => ({ lesson: lessonOf(results, key), chain: recallChain(results, key) }));
@@ -125,7 +127,7 @@ function propagationSection(results, board, details, receiptHref) {
         .map(({ key, seen }) => `${esc(key)} rank ${seen.memory.rank} <code>${shortHash(seen.hash)}</code>${seen.corrected ? " corrected" : ""}`)
         .join("<br>");
       const v = card.verdict;
-      const pill = v === "approve" ? `<span class="pill g">approve</span>` : card.flipped_by_recall_id != null ? `<span class="pill r">held</span>` : `<span class="pill k">held at submit</span>`;
+      const pill = VERDICT_PILL[v](card);
       const name = `<span><b>${esc(card.ticket)}</b> · ${toolName(card.tool)}</span>`;
       const href = receiptHref(card.decision_id);
       const lead = href ? `<a class="rlink" href="${esc(href)}" data-nav aria-label="${esc(`${card.ticket}, ${toolName(card.tool)}, decided ${utc(card.decided_at, { seconds: true })}: open receipt`)}">${name}${ICON.arrow}</a>` : name;
@@ -137,6 +139,19 @@ function propagationSection(results, board, details, receiptHref) {
     <div class="prop">${blocks.join("")}</div>
     <div class="tbox"><table><thead><tr><th>Decision</th><th>Decided</th><th>Read</th><th>Database test</th><th>Verdict</th></tr></thead><tbody>${rows}</tbody></table></div>
     <p class="tcap">Each decision opens its receipt on the release board. Fresh agents from an empty directory with Meko as their only tool. Claude Code ran headless with a strict MCP config; Codex ran read-only with web search off.</p></section>`;
+}
+
+const VERDICT_PILL = {
+  approve: () => `<span class="pill g">approve</span>`,
+  hold: (card) => (card.flipped_by_recall_id != null ? `<span class="pill r">held</span>` : `<span class="pill k">held at submit</span>`),
+  reject: () => `<span class="pill k">rejected</span>`,
+};
+
+const unmeasured = (n, what) => (n ? ` ${plural(n, "run")} had no ${what}.` : "");
+
+function rejectedNote(runs) {
+  const n = runs.filter((r) => r.card.verdict === "reject").length;
+  return n ? `; ${num(n)} ${n === 1 ? "was" : "were"} rejected at submission` : "";
 }
 
 function staleNote(results, stale) {
@@ -276,10 +291,11 @@ export function renderResults({ results, board, details, recalls, sweeps }) {
   const owner = new Map(recalls.flatMap((r) => (sweeps.get(r.recall_id) || []).map((s) => [s.decision_id, r])));
   const receiptHref = (id) => (owner.has(id) ? boardPath(recalls, { recall: owner.get(id), open: id }) : null);
   const falseHolds = flips.filter((s) => s.outcome !== "fail").length;
+  const verified = recalls.filter((r) => r.sweep.verified_on_database).length;
   return `<div class="rep">
-    <div class="band"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(recalls.length)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div>
+    <div class="band"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(verified)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div>
     <header><h1>The receipts behind every tag.</h1>
-      <p class="sub">${plural(recalls.length, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} recall holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response, or is computed from them.</p></header>
+      <p class="sub">${plural(verified, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} recall holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response, or is computed from them.</p></header>
     ${precisionSection(results, recalls, sweeps)}
     ${propagationSection(results, board, details, receiptHref)}
     ${selfLearningSection(results, details)}

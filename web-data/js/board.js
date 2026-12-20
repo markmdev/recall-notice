@@ -55,6 +55,7 @@ const LEDGER_WORDS = {
   pass: (n) => `${num(n)} passed the rerun`,
   na: (n) => `${num(n)} no applicable test`,
   submit: (n) => `${num(n)} held at submit`,
+  reject: (n) => `${num(n)} rejected at submit`,
 };
 
 const LEDGER_JOIN = { late: " + ", na: " + " };
@@ -76,9 +77,12 @@ export function tallyBlock(ctx) {
       <div class="h"><b data-count="hold">${t.hold}</b><span>on hold</span></div>
       <div class="g"><b data-count="kept">${t.kept}</b><span>ended approved</span></div>
       ${t.submit ? `<div class="at"><b data-count="submit">${t.submit}</b><span>held at submit</span></div>` : ""}
+      ${t.reject ? `<div class="rj"><b data-count="reject">${t.reject}</b><span>rejected at submit</span></div>` : ""}
     </div>
-    ${ledgerSVG(groups, { fixId: ctx.fix?.card.decision_id, label: `${ledgerLabel(ctx, groups)} = ${num(t.total)} decisions in the ${recallNo(recall.recall_id)} sweep` })}
-    <p class="sum" data-sum>${ledgerLegend(ctx, groups)} = <b>${num(t.total)}</b> decisions<span class="wide"> in the ${recallNo(recall.recall_id)} sweep</span>.</p>`;
+    ${t.total
+      ? `${ledgerSVG(groups, { fixId: ctx.fix?.card.decision_id, label: `${ledgerLabel(ctx, groups)} = ${num(t.total)} decisions in the ${recallNo(recall.recall_id)} sweep` })}
+    <p class="sum" data-sum>${ledgerLegend(ctx, groups)} = <b>${num(t.total)}</b> decisions<span class="wide"> in the ${recallNo(recall.recall_id)} sweep</span>.</p>`
+      : `<p class="sum" data-sum>No decision has retrieved ${esc(recall.lesson_key)} yet, so ${recallNo(recall.recall_id)} has swept nothing.</p>`}`;
 }
 
 function memoryLine(ctx) {
@@ -88,7 +92,7 @@ function memoryLine(ctx) {
 }
 
 export function notice(ctx) {
-  const { recall, lesson, scan } = ctx;
+  const { recall, lesson, scan, part } = ctx;
   const headline = scan ? `a ${num(scan.page)}-row page now scans ${num(scan.candidate.rows)} rows` : reasonText(recall);
   const prev = earlierRecalls(ctx).at(-1);
   const replaced = prev ? `Amends ${recallNo(prev.recall_id)} (v${prev.version}, ${utcClock(prev.recalled_at)} UTC).` : `<s>${esc(lesson.premise)}</s>`;
@@ -99,7 +103,7 @@ export function notice(ctx) {
       <div class="nleft">
         <div>
           <h1>${esc(recall.lesson_key)} recalled: <em>${esc(sentence(headline))}</em></h1>
-          <p class="sub">${esc(sentence(scan ? recall.reason : recall.premise_change))} <span class="wide">${replaced}</span> These were already approved.</p>
+          <p class="sub">${esc(sentence(scan ? recall.reason : recall.premise_change))} <span class="wide">${replaced}</span>${part.rows.length ? " These were already approved." : ""}</p>
         </div>
         ${memoryLine(ctx)}
       </div>
@@ -112,11 +116,14 @@ function record(ctx) {
   const { recall, chain, lesson, part } = ctx;
   const n = unverifiedHolds(part);
   const b = baseline(ctx);
+  const note = part.rows.length
+    ? `${heldNote(ctx)}. A hold needs a failing YugabyteDB rerun: <b data-count="unverified">${n}</b> unverified holds, ${n ? "recall holds without a failing YugabyteDB rerun" : "every recall hold failed a YugabyteDB rerun"}. The usage test flagged ${num(recall.sweep.relied)} as built on the premise. Holding everything that retrieved it: ${baselineText(b)} precision.`
+    : `No decision in the ledger retrieved ${esc(recall.lesson_key)}, so recall ${recallNo(recall.recall_id)} (v${recall.version}) reran nothing. A decision joins this sweep once an agent run retrieves the lesson.`;
   return `<details class="rec"><summary><span>Recall record</span><small>how the sweep adds up · memory, knowledge, trace</small></summary>
     <div class="recbody">
       <div class="recleft">
         ${historyLine(ctx)}
-        <p class="note">${heldNote(ctx)}. A hold needs a failing YugabyteDB rerun: <b data-count="unverified">${n}</b> unverified holds, ${n ? "recall holds without a failing YugabyteDB rerun" : "every recall hold failed a YugabyteDB rerun"}. The usage test flagged ${num(recall.sweep.relied)} as built on the premise. Holding everything that retrieved it: ${baselineText(b)} precision. <a href="/results" data-nav>See the receipts</a></p>
+        <p class="note">${note} <a href="/results" data-nav>See the receipts</a></p>
       </div>
       <dl class="fields">
         <dt>Lesson</dt><dd><b>${esc(recall.lesson_key)}</b> <span class="status">recalled</span> · ${esc(lesson.title)}</dd>
@@ -161,10 +168,11 @@ export function fixLine(ctx) {
 function readLine(detail, ctx) {
   const { memory, kb, hash, version, corrected } = lessonSeen(detail, ctx);
   const ver = version == null ? esc(ctx.recall.lesson_key) : `v${version}`;
+  if (!memory) return `<span class="read">${kb ? `retrieved <b>${ver}</b> · chunk rank <b>${kb.rank}</b><br>${shortHash(kb.item_id)} · rerank ${score3(kb.score)}` : `matched <b>${ver}</b>`}</span>`;
   if (corrected) {
     return `<span class="read">read <b>corrected ${ver}</b> · rank <b>${memory.rank}</b><br><span class="cur">${shortHash(hash)}</span>${kb ? ` · rerank ${score3(kb.score)}` : ""}</span>`;
   }
-  return `<span class="read">read <b>${ver}</b> ${hash !== ctx.lesson.memory_hash ? `<s>${shortHash(hash)}</s>` : shortHash(hash)} · rank <b>${memory?.rank}</b></span>`;
+  return `<span class="read">read <b>${ver}</b> ${hash !== ctx.lesson.memory_hash ? `<s>${shortHash(hash)}</s>` : shortHash(hash)} · rank <b>${memory.rank}</b></span>`;
 }
 
 export function heldTag(row, detail, ctx) {
@@ -201,11 +209,14 @@ const MINI = {
   pass: { icon: ICON.check, says: "ended approved, passed the YugabyteDB rerun" },
   na: { icon: ICON.dash, says: "ended approved, no applicable test" },
   grey: { icon: ICON.warn, says: "held at submission" },
+  rej: { icon: ICON.cross, says: "rejected at submission" },
 };
+
+const miniKind = (row) => (row.new_verdict === "reject" ? "rej" : row.new_verdict === "hold" ? "grey" : row.outcome === "pass" ? "pass" : "na");
 
 function miniTag(row, ctx) {
   const rank = lessonSeen(ctx.details.get(row.decision_id), ctx).memory?.rank;
-  const kind = row.new_verdict !== "approve" ? "grey" : row.outcome === "pass" ? "pass" : "na";
+  const kind = miniKind(row);
   const label = `${row.card.ticket}, ${toolName(row.card.tool)}, ${MINI[kind].says}${row.card.after_recall ? ", decided after a recall" : ""}: open trace`;
   return `<button class="mtag ${kind}${row.card.after_recall ? " after" : ""}" data-card="${esc(row.decision_id)}" aria-label="${esc(label)}" title="${esc(label)}">${MINI[kind].icon}<b>${row.card.tool === "codex" ? "Codex" : "Claude"}</b><small>${rank != null ? `rank ${rank}` : "—"}</small></button>`;
 }
@@ -218,20 +229,20 @@ function submitLegend(ctx, row) {
 
 function sparedRow(ctx) {
   const { part } = ctx;
-  const rows = [...part.spared, ...part.heldAtApproval];
+  const rows = [...part.spared, ...part.heldAtApproval, ...part.rejected];
   if (!rows.length) return "";
   const groups = new Map();
   for (const r of rows) groups.set(r.card.ticket, [...(groups.get(r.card.ticket) || []), r]);
   const hasAfter = rows.some((r) => r.card.after_recall);
   const split = outcomeSplit(part.spared);
   const why = [split.pass ? `${num(split.pass)} passed the YugabyteDB rerun` : "", split.na ? `${num(split.na)} had no applicable database test` : "", split.fail ? `${num(split.fail)} failed` : ""].filter(Boolean).join("; ");
-  const atSubmit = part.heldAtApproval.length ? ` ${plural(part.heldAtApproval.length, "more was", "more were")} already held at submission.` : "";
+  const atSubmit = `${part.heldAtApproval.length ? ` ${plural(part.heldAtApproval.length, "more was", "more were")} already held at submission.` : ""}${part.rejected.length ? ` ${plural(part.rejected.length, "was", "were")} rejected at submission.` : ""}`;
   return `<section class="spared">
     <div class="rowhead"><h2>Not newly held</h2><p><b>${num(part.spared.length)} ended approved.</b> ${why}.${atSubmit}</p></div>
     <div class="rail"><div class="minis">${[...groups]
       .map(([t, rs]) => `<div class="mgroup"><span>${esc(t)} · ${rs.length}</span><div class="mrow">${rs.map((r) => miniTag(r, ctx)).join("")}</div></div>`)
       .join("")}</div></div>
-    <p class="minicap">${split.pass ? `<span><i class="pass"></i>passed the YugabyteDB rerun</span>` : ""}${split.na ? `<span><i class="na"></i>no applicable test, nothing rerun</span>` : ""}${hasAfter ? `<span><i class="after"></i>decided after a recall</span>` : ""}${part.heldAtApproval.map((r) => `<span>${ICON.warn} ${esc(submitLegend(ctx, r))}</span>`).join("")}</p>
+    <p class="minicap">${split.pass ? `<span><i class="pass"></i>passed the YugabyteDB rerun</span>` : ""}${split.na ? `<span><i class="na"></i>no applicable test, nothing rerun</span>` : ""}${hasAfter ? `<span><i class="after"></i>decided after a recall</span>` : ""}${part.heldAtApproval.map((r) => `<span>${ICON.warn} ${esc(submitLegend(ctx, r))}</span>`).join("")}${part.rejected.length ? `<span>${ICON.cross} rejected at submission, before any sweep</span>` : ""}</p>
   </section>`;
 }
 
@@ -269,7 +280,7 @@ export function renderBoard(ctx) {
   for (let k = 0; k < items.length; k += cols) rails.push(`<div class="rail"><div class="tags" style="--cols:${cols}">${items.slice(k, k + cols).join("")}</div></div>`);
   const who = [...new Set(part.held.map((r) => toolName(r.card.tool)))].join(" and ");
   return `${notice(ctx)}
-  <div class="rowhead"><h2>On hold · ${esc(part.held[0]?.card.ticket || recall.lesson_key)}</h2><p><span class="wide">${plural(n, "approved decision")} from ${who} built on ${esc(recall.lesson_key)}${n ? ": " : "."}</span>${n ? heldSplit(ctx) : ""}</p></div>
+  <div class="rowhead"><h2>On hold · ${esc(part.held[0]?.card.ticket || recall.lesson_key)}</h2><p>${n ? `<span class="wide">${plural(n, "approved decision")} from ${who} built on ${esc(recall.lesson_key)}: </span>${heldSplit(ctx)}` : `No approved decision is on hold for ${esc(recall.lesson_key)}.`}</p></div>
   <div class="rails">${rails.join("")}</div>
   ${fixStrip(ctx)}
   ${record(ctx)}

@@ -10,7 +10,8 @@ const B = document.body;
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const BACKGROUND = ["header.bar", "#deck", "#ctl", "#board", "#results"];
-const S = { data: null, active: null, ctx: null, openId: null, compare: null, lastFocus: null, running: null, epoch: 0 };
+const STOPS = 'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const S = { data: null, route: null, active: null, ctx: null, openId: null, compare: null, lastFocus: null, run: null, reported: null, epoch: 0 };
 const bump = () => ++S.epoch;
 
 function toast(msg) {
@@ -18,16 +19,14 @@ function toast(msg) {
   t.textContent = msg;
   t.classList.add("on");
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => t.classList.remove("on"), 2200);
+  toast.t = setTimeout(() => t.classList.remove("on"), Math.max(2200, msg.length * 60));
 }
 
-async function load() {
+async function fetchLedger() {
   const [board, results] = await Promise.all([api.board(), api.results()]);
   const recalls = M.latestRecalls(results);
-  if (!recalls.length) throw new Error("no verified recall in the ledger yet");
-  S.data = { board, results, recalls, cards: new Set(board.cards.map((c) => c.decision_id)), details: new Map(), loading: new Map(), building: new Map(), reported: false };
-  S.active = null;
-  S.ctx = null;
+  if (!recalls.length) throw new Error("no recall has been issued in this ledger yet");
+  return { board, results, recalls, cards: new Set(board.cards.map((c) => c.decision_id)), details: new Map(), loading: new Map(), building: new Map(), report: null };
 }
 
 function detail(D, id) {
@@ -81,8 +80,22 @@ function decode(text) {
   }
 }
 
-function readRoute() {
-  const D = S.data;
+function reportOf(D) {
+  if (!D.report) {
+    const build = async () => {
+      const ctxs = await Promise.all(D.recalls.map((r) => buildCtx(D, r)));
+      await Promise.all(D.board.cards.filter((c) => c.after_recall).map((c) => detail(D, c.decision_id)));
+      return new Map(ctxs.map((c) => [c.recall.recall_id, c.part.rows]));
+    };
+    D.report = build().catch((err) => {
+      D.report = null;
+      throw err;
+    });
+  }
+  return D.report;
+}
+
+function readRoute(D = S.data) {
   const q = new URLSearchParams(location.search);
   const results = cleanPath(location.pathname) === "/results";
   const hold = /^#hold=(.+)$/.exec(location.hash);
@@ -113,6 +126,11 @@ async function resolve(D, route) {
   return { ...route, open: null, hold: null };
 }
 
+async function prepare(D, route) {
+  const r = await resolve(D, route);
+  await (r.results ? reportOf(D) : buildCtx(D, recallOf(D, r.recall)));
+}
+
 const boardUrl = () => M.boardPath(S.data.recalls, { recall: recallOf(S.data, S.active), open: S.openId, hold: S.compare });
 
 function syncUrl() {
@@ -121,8 +139,17 @@ function syncUrl() {
   if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url);
 }
 
+function keepFocus(root, render) {
+  const el = root.contains(document.activeElement) ? document.activeElement : null;
+  const again = el?.id ? `#${el.id}` : el?.dataset.recall ? `[data-recall="${el.dataset.recall}"]` : null;
+  render();
+  if (again) $(again, root)?.focus({ preventScroll: true });
+}
+
 function renderControls() {
   const D = S.data;
+  const run = S.run;
+  const busy = run && run.state !== "unread";
   const tabs = D.recalls
     .map((r) => `<button class="rtab" data-recall="${r.recall_id}" aria-pressed="${r.recall_id === S.active}"><span class="no">${M.recallNo(r.recall_id)}</span><b>${esc(r.lesson_key)}</b><span class="d">${esc(recallTab(r, M.evidenceFor(D.results, r.lesson_key).scan))}</span></button>`)
     .join("");
@@ -132,11 +159,11 @@ function renderControls() {
     .join("");
   const live = D.board.mode === "live"
     ? `<div class="demo">
-      <button class="btn" id="run" popovertarget="opts"${S.running ? " disabled" : ""}>${ICON.agent}<span>${S.running ? `Running ${esc(S.running)}…` : "Run live agent"}</span></button>
+      <button class="btn" id="run" popovertarget="opts"${busy ? " disabled" : ""}>${ICON.agent}<span>${busy ? `${run.state === "running" ? "Running" : "Loading"} ${esc(run.who)}…` : "Run live agent"}</span></button>
       <div class="menu" id="opts" popover role="group" aria-label="Start a real agent run"><span class="dlabel">Live · starts a real run</span>${runs}</div>
-    </div>`
+    </div>${run?.state === "unread" ? `<p class="runmsg"><span>${esc(run.who)} finished, but the board couldn’t reload: ${esc(run.error)}.</span><button class="btn" data-reload>Reload the board</button></p>` : ""}`
     : "";
-  $("#ctl").innerHTML = `<div class="wrap"><div class="recalls" role="group" aria-label="Choose a recall">${tabs}</div>${live}</div>`;
+  keepFocus($("#ctl"), () => ($("#ctl").innerHTML = `<div class="wrap"><div class="recalls" role="group" aria-label="Choose a recall">${tabs}</div>${live}</div>`));
   const menu = $("#opts");
   if (!menu) return;
   menu.addEventListener("toggle", (e) => {
@@ -168,6 +195,7 @@ function setView(results) {
 async function restore(route) {
   const D = S.data;
   const epoch = bump();
+  S.route = route;
   closeMenu();
   const r = await resolve(D, route);
   if (epoch !== S.epoch) return false;
@@ -191,11 +219,11 @@ async function restore(route) {
   if (r.hold) {
     S.openId = null;
     S.compare = r.hold;
-    showDrawer(compareHTML(ctx, r.hold), "compare");
+    showDrawer(compareHTML(ctx, r.hold), "compare", r.hold);
   } else if (r.open) {
     S.compare = null;
     S.openId = r.open;
-    showDrawer(drawerHTML(D.details.get(r.open), ctx), "receipt");
+    showDrawer(drawerHTML(D.details.get(r.open), ctx), "receipt", r.open);
   } else hideDrawer();
   syncUrl();
   return true;
@@ -208,36 +236,67 @@ const closeCard = () => B.dataset.open === "1" && go({ open: null, hold: null })
 
 async function runLive(ticket, tool) {
   const who = `${toolName(tool)} on ${ticket}`;
-  S.running = who;
+  S.run = { who, state: "running", launch: S.epoch };
   renderControls();
-  let run;
+  let res;
   try {
-    run = await api.run(ticket, tool);
+    res = await api.run(ticket, tool);
   } catch (err) {
-    S.running = null;
+    S.run = null;
     renderControls();
     toast(`Live run failed: ${err.message}`);
     return;
   }
-  S.running = null;
-  await load();
-  renderControls();
-  const id = run.decisions[0]?.card.decision_id;
-  const idle = B.dataset.view === "board" && B.dataset.open !== "1";
-  await restore({ ...readRoute(), ...(id && idle ? { open: id, hold: null } : {}) });
-  toast(`${who} finished and was swept.`);
+  S.run = { ...S.run, id: res.decisions[0]?.card.decision_id ?? null, swept: res.swept, reason: res.reason };
+  await showRun();
 }
 
-function showDrawer(html, kind) {
+function wanted(D, run) {
+  const route = { ...S.route, recall: (recallOf(D, S.route.recall) || D.recalls[0]).recall_id };
+  const untouched = S.epoch === run.launch;
+  return untouched && run.swept && D.cards.has(run.id) ? { ...route, open: run.id, hold: null } : route;
+}
+
+async function showRun() {
+  const run = (S.run = { ...S.run, state: "loading" });
+  renderControls();
+  let D;
+  let route;
+  try {
+    D = await fetchLedger();
+    do {
+      route = wanted(D, run);
+      await prepare(D, route);
+    } while (JSON.stringify(route) !== JSON.stringify(wanted(D, run)));
+  } catch (err) {
+    S.run = { ...run, state: "unread", error: err.message };
+    renderControls();
+    toast(`${run.who} finished, but the board couldn’t reload: ${err.message}`);
+    return;
+  }
+  S.run = null;
+  S.data = D;
+  renderControls();
+  await restore(route);
+  toast(run.swept ? `${run.who} finished and was swept.` : `${run.who} finished, but no recall sweep applied: ${run.reason}.`);
+}
+
+const scroller = (drawer) => $(".dscroll, .cscroll", drawer);
+
+function showDrawer(html, kind, id) {
   const drawer = $("#drawer");
-  if (B.dataset.open !== "1") S.lastFocus = document.activeElement;
+  const open = B.dataset.open === "1";
+  const place = open && drawer.dataset.kind === kind && drawer.dataset.shown === id ? { top: scroller(drawer).scrollTop, stop: $$(STOPS, drawer).indexOf(document.activeElement) } : null;
+  if (!open) S.lastFocus = document.activeElement;
   drawer.innerHTML = html;
   drawer.dataset.kind = kind;
+  drawer.dataset.shown = id;
   drawer.setAttribute("aria-label", kind === "compare" ? "Hold comparison" : "Decision trace");
   drawer.scrollTop = 0;
   B.dataset.open = "1";
   setInert(true);
-  drawer.focus({ preventScroll: true });
+  if (place) scroller(drawer).scrollTop = place.top;
+  ((place && $$(STOPS, drawer)[place.stop]) || drawer).focus({ preventScroll: true });
 }
 
 function hideDrawer() {
@@ -247,8 +306,8 @@ function hideDrawer() {
   if (B.dataset.open !== "1") return;
   B.dataset.open = "0";
   setInert(false);
-  const opener = S.lastFocus?.isConnected && S.lastFocus.getClientRects().length ? S.lastFocus : $(`#board [data-card="${CSS.escape(shown)}"]`);
-  opener?.focus({ preventScroll: true });
+  if (S.lastFocus?.isConnected && S.lastFocus.getClientRects().length) S.lastFocus.focus({ preventScroll: true });
+  else $(`#board [data-card="${CSS.escape(shown)}"]`)?.focus();
 }
 
 function setInert(on) {
@@ -257,7 +316,7 @@ function setInert(on) {
 
 function trapTab(e) {
   const drawer = $("#drawer");
-  const stops = $$('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])', drawer);
+  const stops = $$(STOPS, drawer);
   if (!stops.length) return;
   const here = document.activeElement;
   const inside = drawer.contains(here) && here !== drawer;
@@ -303,15 +362,13 @@ function copySource(kind) {
 }
 
 async function showResults(D) {
-  if (D.reported) return;
+  if (S.reported === D) return;
   const el = $("#results");
   el.innerHTML = `<p class="loading">Loading receipts…</p>`;
-  const ctxs = await Promise.all(D.recalls.map((r) => buildCtx(D, r)));
-  await Promise.all(D.board.cards.filter((c) => c.after_recall).map((c) => detail(D, c.decision_id)));
+  const sweeps = await reportOf(D);
   if (D !== S.data) return;
-  const sweeps = new Map(ctxs.map((c) => [c.recall.recall_id, c.part.rows]));
   el.innerHTML = renderResults({ results: D.results, board: D.board, details: D.details, recalls: D.recalls, sweeps });
-  D.reported = true;
+  S.reported = D;
 }
 
 function navigate(href) {
@@ -351,8 +408,9 @@ document.addEventListener("click", (e) => {
   const run = e.target.closest("[data-run-ticket]");
   if (run) {
     closeMenu();
-    runLive(run.dataset.runTicket, run.dataset.runTool);
+    return void runLive(run.dataset.runTicket, run.dataset.runTool);
   }
+  if (e.target.closest("[data-reload]")) showRun();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeCard();
@@ -364,7 +422,7 @@ addEventListener("hashchange", () => S.data && restore(readRoute()));
 
 async function boot() {
   try {
-    await load();
+    S.data = await fetchLedger();
     const { board } = S.data;
     const mode = $("#mode");
     mode.dataset.mode = board.mode;

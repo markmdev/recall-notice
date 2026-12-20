@@ -230,10 +230,17 @@ indexed, so no document id has to be supplied by hand. `run` writes transcripts 
 `--run-root`.
 
 In live mode the board never starts an agent or issues a recall on its own; recalls are issued from the CLI.
-**Run live agent** lists every ticket and agent the server can run for the lesson's latest recall, whether or not
-any agent has run after it yet. Choosing one starts a real Claude Code or Codex run against Meko, guarded by the
-search cap, sweeps it, then reloads the board, the sweep and the results and opens the new receipt. The header pill
-reads **Live AMP + Meko**.
+The board shows each lesson's latest recall as soon as it is issued, including one whose sweep has no receipts yet
+because no decision has retrieved the lesson. **Run live agent** lists every ticket and agent the server can run for
+that recall, whether or not any agent has run after it yet. Choosing one starts a real Claude Code or Codex run
+against Meko, guarded by the search cap, sweeps it, then reloads the board, the sweep and the results and opens the
+new receipt. The header pill reads **Live AMP + Meko**.
+
+A run has three honest endings besides a swept receipt. An agent process that exits non-zero is an error: nothing is
+ingested and the board says the run failed. A run that finishes without retrieving the recalled lesson is stored but
+not swept, and the board says no recall sweep applied. A run whose SQL the approval check rejects is swept and shown
+as **Rejected**, counted apart from holds and approvals. If the board cannot reload after a run, it keeps what it
+was showing and offers **Reload the board**, which repeats the reads without starting another run.
 
 ## Check your own SQL
 
@@ -272,7 +279,7 @@ jobs:
 | `GET /api/results` | Precision per recall, recalls, lessons, self-learning checks, evidence, Meko usage |
 | `GET /api/recalls/:recall_id` | One recall and its sweep, plus `run_targets`: the ticket and agent pairs a live run can start for it (empty unless it is the lesson's latest recall). Read-only |
 | `POST /api/recalls` `{"recall": "PAGE-9@2"}` | Issues the recall (live) or replays it (recorded or already done) |
-| `POST /api/simulate-post-recall` `{"ticket", "tool"}` | Runs a fresh agent after the recall (live) or returns the recorded ones |
+| `POST /api/simulate-post-recall` `{"ticket", "tool"}` | Runs a fresh agent after the recall (live) or returns the recorded ones, with `swept` and, when no sweep applied, a `reason`. 502 if the agent process exits non-zero |
 
 Every JSON body under `/api/` carries `mode`. The Worker also sends `x-recall-notice-mode: recorded` on its JSON
 responses; static files carry no mode. POST bodies must be JSON objects, or both servers answer 422.
@@ -285,7 +292,7 @@ uv run pytest                    # engine, parsers, Meko guards, recall invarian
 npm ci
 npm test                         # Worker contract, the board partition and tally, each hold's own comparison, drawer and results copy
 npx playwright install chromium
-npm run e2e                      # Playwright at 1440 px, iPhone 13 and the 1440×900 / 390×844 folds against recorded FastAPI
+npm run e2e                      # Playwright at 1440 px, iPhone 13 and the 1440×900 / 390×844 folds against recorded FastAPI, plus live runs on generated responses
 E2E_SERVER=worker npm run e2e    # the same suite against `wrangler dev --local`
 npm run e2e:harness              # the e2e server harness: occupied port, early exit, teardown
 ```

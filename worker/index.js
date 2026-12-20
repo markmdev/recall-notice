@@ -49,8 +49,8 @@ function runTargets(recalls, recall) {
 export function reconcile(sweep, cards) {
   const original = new Map(cards.map((c) => [c.decision_id, c.original_verdict]));
   const count = (old, neu) => sweep.filter((r) => r.old_verdict === old && r.new_verdict === neu).length;
-  const board = { recall_holds: count("approve", "hold"), ended_approved: sweep.filter((r) => r.new_verdict === "approve").length, held_at_submission: count("hold", "hold") };
-  board.total = board.recall_holds + board.ended_approved + board.held_at_submission;
+  const board = { recall_holds: count("approve", "hold"), ended_approved: sweep.filter((r) => r.new_verdict === "approve").length, held_at_submission: count("hold", "hold"), rejected_at_submission: sweep.filter((r) => r.new_verdict === "reject").length };
+  board.total = board.recall_holds + board.ended_approved + board.held_at_submission + board.rejected_at_submission;
   const conflicts = sweep.filter((r) => r.old_verdict !== original.get(r.decision_id)).map((r) => r.decision_id).sort();
   const kept = sweep.filter((r) => r.old_verdict === r.new_verdict).length;
   const unchanged = ["approve", "hold", "reject"].filter((v) => count(v, v)).map((v) => `${count(v, v)} ${v} → ${v}`).join(", ");
@@ -109,7 +109,8 @@ export async function handleApi(request, env) {
     const decisions = Object.values(snap.decisions).filter(
       (d) => d.card.after_recall && d.card.ticket === ticket && d.card.tool === tool,
     );
-    return json({ ...recorded, replayed: true, decisions });
+    const reason = decisions.length ? null : `the recording holds no ${tool} run on ${ticket} decided after a recall`;
+    return json({ ...recorded, replayed: true, decisions, swept: decisions.length > 0, reason });
   }
 
   return json({ detail: "not found" }, 404);
