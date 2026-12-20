@@ -75,8 +75,9 @@ YugabyteDB 2026.1.3.2, tenant 7, 3 batches per relay:
 | Shared lease class 7707 for email and webhook relays | webhook relay **turned away 340 times**; 96.9 rows/s |
 | Email 7707, webhook 7701 | 0 turn-aways; 191.1 rows/s |
 
-These are the lesson's own evidence runs. Each held MAIL-77 decision also has its own rerun of the SQL that agent
-submitted: five duplicated 300 of 600 sends and one early Codex decision duplicated 200.
+These are the lesson's own evidence runs. Each of the six MAIL-77 recall holds also has its own rerun of the SQL
+that agent submitted: five duplicated 300 of 600 sends and one early Codex decision duplicated 200. A seventh MAIL-77
+decision was held at submission and has no rerun.
 
 | PAGE-9 query (200k rows, tenant 7 = 60,191 rows) | Depth 2,000 | Depth 50,000 |
 | --- | --- | --- |
@@ -131,7 +132,7 @@ SQL on YugabyteDB instead of trusting retrieval scores alone.
 | **Conversations** | Agent runs and recalls are saved as conversations | 13 created, 6 messages appended |
 | **Memory** | One memory per lesson. A recall updates it in place: same id, new hash, so a stale read is provable | All 9 lessons have a memory. 2 updates, 14 reads by id. HOOK-58 `101b540d → f6eec264 → f7dd5c4b`, PAGE-9 `6e95acde → a10a3da6` |
 | **Self-learning loop** | `selflearning_status` for the window share, `selflearning_query_log` to pick a logged query, and `selflearning_verify` to replay it after a recall. Meko's separate human Learnings review and promotion flow was not used | 2 status checks (one before recalls No. 002 and No. 003, one after both), 2 query-log reads, 2 replays (one after each of those recalls); quality 8% → 20% |
-| **Knowledge base** | One document per version of a lesson that has one. Uploads must open with a `#` heading and count only once `chunks_processed` is above zero; a recall then deletes the superseded document | 6 of the 9 lessons have a document, one chunk each. 6 uploads; 3 delete calls, 2 recorded as successful recall steps (Day 4 logged one error and a retry) |
+| **Knowledge base** | One document per version of a lesson that has one. Uploads must open with a `#` heading and count only once `chunks_processed` is above zero; a recall then attempts to delete the superseded document | 6 of the 9 lessons have a document, one chunk each. 6 uploads; 3 delete calls, 2 recorded as successful recall steps (Day 4 logged one error and a retry) |
 | **Artifacts** | The measurement behind a lesson, addressed by SHA-256 | 7 of the 9 lessons carry an artifact hash; 4 artifact uploads |
 | **Decision traces** | A lesson's trace conversation; a recall appends its reasoning to it, and skips the step for a lesson without one | 5 of the 9 lessons have a trace conversation. HOOK-58 v3 appended trace message `5f2d7c05` |
 | **AMP Postgres** | The `recall` schema (`sql/schema.sql`) is the ledger everything else is read from | 852 lineage rows, 57 verifications, 54 reruns, 76 Meko calls; 3 recalls |
@@ -267,8 +268,11 @@ was showing and offers **Reload the board**, which repeats the reads without sta
 `--verify` it also reruns the SQL on the YugabyteDB lab (`YB_DSN`). It prints a JSON verdict and exits 1 when the SQL
 depends on the recalled premise, fails the rerun, or takes a lease whose key the lab cannot evaluate, such as a
 placeholder left for a reviewer to fill in. That last case is the one the release board holds at submission; the
-check and the board's approval check share one rule for it, and the verdict names the key in `held_at_submission`.
-SQL with no claim or cursor for the lesson's verifier is not applicable and exits 0.
+check and the board's approval check share one rule for it, and the verdict sets `held_at_submission` and gives the
+key in `reason`. It exits 0 only when none of those apply: the usage test does not flag the SQL, no lease is
+unevaluable and, with `--verify`, the rerun does not fail. A rerun with nothing to run is not applicable, which is not
+a failure but not a pass either: SQL the usage test flags still exits 1. Input with no SQL in it is an error and
+exits 2.
 
 ```sh
 uv run recall-notice check-sql HOOK-58 examples/mail-77-outbox.sql            # usage test only, no database

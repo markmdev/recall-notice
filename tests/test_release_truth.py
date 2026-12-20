@@ -216,6 +216,23 @@ def test_every_cli_line_in_the_readme_parses():
         assert cmd in joined, cmd
 
 
+def test_the_readme_pull_request_step_checks_a_file_the_repository_ships():
+    readme = (ROOT / "README.md").read_text()
+    steps = [l.split("run:", 1)[1].strip() for l in readme.splitlines() if l.strip().startswith("- run: uv run recall-notice ")]
+    assert steps == ["uv run recall-notice check-sql HOOK-58 examples/mail-77-outbox.sql"]
+    a = cli.parser().parse_args(steps[0].split()[3:])
+    assert a.fn is cli.cmd_check_sql and (ROOT / a.file).is_file()
+
+
+def test_the_readme_fresh_ledger_sequence_passes_the_id_of_its_only_recall():
+    lines = [l.split("  #")[0].strip() for l in (ROOT / "README.md").read_text().splitlines() if l.startswith("uv run recall-notice ")]
+    parsed = [cli.parser().parse_args(l.split()[3:]) for l in lines]
+    issued = [i for i, a in enumerate(parsed) if a.fn is cli.cmd_recall]
+    after = [a for a in parsed[issued[0] + 1:] if a.fn is cli.cmd_selflearning]
+    assert len(issued) == 1
+    assert [(a.action, a.recall_id) for a in after] == [("status", 1), ("verify", 1)]
+
+
 def test_readme_pins_the_lab_engine_and_names_the_shell_prerequisites():
     readme = (ROOT / "README.md").read_text()
     assert "yugabytedb/yugabyte:latest" not in readme

@@ -121,17 +121,21 @@ def cmd_selflearning(a, s):
 
 
 def cmd_check_sql(a, s):
-    from .lessons import CATALOG, usage_test
+    from .lessons import CATALOG, normalize_sql, usage_test
     from_stdin = a.file == "-"
+    name = "<stdin>" if from_stdin else Path(a.file).name
     sql = sys.stdin.read() if from_stdin else Path(a.file).read_text()
+    if not normalize_sql(sql):
+        print(f"recall-notice check-sql: error: no SQL to check in {name}", file=sys.stderr)
+        sys.exit(2)
     u = usage_test(a.lesson, sql)
-    out = {"lesson": a.lesson, "file": "<stdin>" if from_stdin else Path(a.file).name,
-           "relied_on_recalled_premise": u.relied, "test": u.test, "reason": u.reason}
+    out = {"lesson": a.lesson, "file": name, "relied_on_recalled_premise": u.relied, "test": u.test, "reason": u.reason}
     failed = u.relied
     verifier = CATALOG[a.lesson].verifier
     placeholder = contention.unevaluable_lease(sql) if verifier == "relay_contention" else None
     if placeholder:
-        out["held_at_submission"] = placeholder
+        out["held_at_submission"] = True
+        out["reason"] = placeholder
         failed = True
     if a.verify:
         outcome, metrics, _ = rerun.run_verifier(verifier, sql, s.yb_dsn)
@@ -201,7 +205,7 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--last", default="30d")
     x.set_defaults(fn=cmd_selflearning)
     x = sub.add_parser("check-sql", help="exit 1 if SQL depends on a recalled premise, leaves its lease key as a placeholder the approval "
-                                         "check holds, or (with --verify) fails the YugabyteDB rerun")
+                                         "check holds, or (with --verify) fails the YugabyteDB rerun; exit 2 if there is no SQL")
     x.add_argument("lesson", choices=["HOOK-58", "PAGE-9"])
     x.add_argument("file", nargs="?", default="-", help="SQL file; omit it or pass - to read standard input")
     x.add_argument("--verify", action="store_true")
