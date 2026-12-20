@@ -16,6 +16,7 @@ from .tickets import TICKETS
 LESSONS = Path(__file__).resolve().parents[2] / "lessons"
 WEB = Path(__file__).resolve().parents[2] / "web-data"
 TICKET_LESSON = {"MAIL-77": "HOOK-58", "HOOK-61": "HOOK-58", "AUDIT-88": "PAGE-9", "AUDIT-94": "PAGE-9"}
+TOOLS = ("claude_code", "codex")
 
 
 class RecallBody(BaseModel):
@@ -40,6 +41,7 @@ class SweepResponse(BaseModel):
     recall: dict
     sweep: list[dict]
     reconciliation: dict
+    run_targets: list[dict]
 
 
 class SimulateResponse(BaseModel):
@@ -77,6 +79,13 @@ class Source:
 def _sweep(snap: dict, recall_id: int) -> list[dict]:
     return [{"decision_id": d["card"]["decision_id"], **x} for d in snap["decisions"].values() for x in d["reruns"]
             if x["recall_id"] == recall_id]
+
+
+def run_targets(recalls: list[dict], recall: dict) -> list[dict]:
+    key = recall["lesson_key"]
+    if recall["recall_id"] != max(r["recall_id"] for r in recalls if r["lesson_key"] == key):
+        return []
+    return [{"ticket": ticket, "tool": tool} for ticket, lesson in TICKET_LESSON.items() if lesson == key for tool in TOOLS]
 
 
 def reconcile(sweep: list[dict], cards: list[dict]) -> dict:
@@ -144,7 +153,8 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
         if recall is None:
             raise HTTPException(404, "no such recall")
         sweep = _sweep(s, recall_id)
-        return {"mode": src.mode, "recall": recall, "sweep": sweep, "reconciliation": reconcile(sweep, s["board"]["cards"])}
+        return {"mode": src.mode, "recall": recall, "sweep": sweep, "reconciliation": reconcile(sweep, s["board"]["cards"]),
+                "run_targets": run_targets(s["results"]["recalls"], recall)}
 
     @app.post("/api/recalls", response_model=RecallResponse)
     def post_recall(body: RecallBody):
@@ -169,7 +179,7 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
 
     @app.post("/api/simulate-post-recall", response_model=SimulateResponse)
     def simulate(body: SimulateBody):
-        if body.ticket not in TICKET_LESSON or body.tool not in ("claude_code", "codex"):
+        if body.ticket not in TICKET_LESSON or body.tool not in TOOLS:
             raise HTTPException(422, "unknown ticket or tool")
         if src.mode == "recorded":
             s = src.snap()

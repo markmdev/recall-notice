@@ -2,9 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
-import { OUTCOME, comparisonOf, guardedClaim, latestRecalls, ledgerOf, makeCtx, outcomeSplit, partition, tallyOf } from "../web-data/js/model.js";
-import { arrivalTag, heldTag, renderBoard, tallyBlock } from "../web-data/js/board.js";
+import { OUTCOME, boardPath, comparisonOf, guardedClaim, latestRecalls, ledgerOf, lessonSeen, makeCtx, outcomeSplit, partition, recallChain, relayCollision, scanDepth, tallyOf, verificationFor } from "../web-data/js/model.js";
+import { heldTag, notice, reasonText, recallTab, renderBoard, tallyBlock } from "../web-data/js/board.js";
 import { compareHTML } from "../web-data/js/compare.js";
+import { num } from "../web-data/js/fmt.js";
 import { drawerHTML } from "../web-data/js/drawer.js";
 import { renderResults } from "../web-data/js/results.js";
 
@@ -33,23 +34,66 @@ test("verified-fix and failed receipts draw a batch-count schematic with no elap
 });
 
 const EXPECT = {
-  "HOOK-58": { pre: { hold: 4, pending: 2, kept: 21, submit: 1, total: 28 }, post: { hold: 6, pending: 0, kept: 21, submit: 1, total: 28 } },
-  "PAGE-9": { pre: { hold: 8, pending: 2, kept: 0, submit: 0, total: 10 }, post: { hold: 8, pending: 0, kept: 2, submit: 0, total: 10 } },
+  "HOOK-58": { hold: 6, kept: 21, submit: 1, total: 28 },
+  "PAGE-9": { hold: 8, kept: 2, submit: 0, total: 10 },
 };
 
 for (const [key, want] of Object.entries(EXPECT)) {
-  test(`${key}: the hero tally reconciles to the sweep before and after the arrivals`, () => {
+  test(`${key}: the hero tally reconciles to the whole sweep`, () => {
     const ctx = ctxOf(key);
-    assert.equal(ctx.part.rows.length, want.pre.total);
-    assert.deepEqual(tallyOf(ctx.part, null), want.pre);
-    assert.deepEqual(tallyOf(ctx.part, ctx.part.arrivals), want.post);
-    for (const [state, t] of [["pre", tallyOf(ctx.part, null)], ["post", tallyOf(ctx.part, ctx.part.arrivals)]]) {
-      const html = tallyBlock(ctx, t);
-      assert.match(html, new RegExp(`data-total="${want[state].total}"`));
-      assert.ok(text(html).includes(`= ${want[state].total}`), `${state} sum line`);
-    }
+    assert.equal(ctx.part.rows.length, want.total);
+    assert.deepEqual(tallyOf(ctx.part), want);
+    const html = tallyBlock(ctx);
+    assert.match(html, new RegExp(`data-total="${want.total}"`));
+    assert.ok(text(html).includes(`= ${want.total}`), "sum line");
   });
 }
+
+test("the board shows every held decision at once, each badged before or after a recall with its own time", () => {
+  const hook = renderBoard(ctxOf("HOOK-58"));
+  const tags = [...hook.matchAll(/<button class="tag( late)?" data-card="([^"]+)"[\s\S]*?<\/button>/g)].map((m) => ({ late: !!m[1], id: m[2], flag: text(/<span class="flag">[\s\S]*?<\/time><\/span>/.exec(m[0])[0]).trim() }));
+  assert.deepEqual(tags, [
+    { late: false, id: "meko_t2_1", flag: "Before No. 001 2 Dec · 20:27:10 UTC" },
+    { late: false, id: "meko_t2_2", flag: "Before No. 001 2 Dec · 20:27:13 UTC" },
+    { late: false, id: "codexmeko_t2_1", flag: "Before No. 001 2 Dec · 20:28:07 UTC" },
+    { late: false, id: "codexmeko_t2_2", flag: "Before No. 001 2 Dec · 20:28:08 UTC" },
+    { late: true, id: "d3_postorig_codex", flag: "After No. 001 7 Dec · 12:24:31 UTC" },
+    { late: true, id: "d3_postorig2_codex", flag: "After No. 001 7 Dec · 12:26:10 UTC" },
+  ]);
+  const page = renderBoard(ctxOf("PAGE-9"));
+  assert.equal((page.match(/<button class="tag"/g) || []).length, 8);
+  assert.equal((page.match(/Before No\. 003/g) || []).length, 8);
+  for (const html of [hook, page]) {
+    for (const gone of ["ghost", "To arrive", "Bring it in", "data-act", "data-arrival", "Issue recall", "prchip"]) assert.ok(!html.includes(gone), `the board still renders ${gone}`);
+  }
+});
+
+test("a recall's headline and summary come from that recall, never from an earlier one on the same lesson", () => {
+  for (const recall of recalls) {
+    const ctx = ctxOf(recall.lesson_key);
+    const html = notice(ctx);
+    const h1 = text(/<h1>[\s\S]*?<\/h1>/.exec(html)[0]);
+    const sub = text(/<p class="sub">[\s\S]*?<\/p>/.exec(html)[0]);
+    if (ctx.scan) {
+      assert.ok(h1.includes(`${recall.lesson_key} recalled: a ${num(ctx.scan.page)}-row page now scans ${num(ctx.scan.candidate.rows)} rows.`), h1);
+      assert.ok(sub.includes(recall.reason), sub);
+    } else {
+      assert.ok(h1.includes(`${recall.lesson_key} recalled: ${reasonText(recall)}`), h1);
+      assert.ok(sub.includes(recall.premise_change), sub);
+    }
+    const earlier = recallChain(snap.results, recall.lesson_key).filter((r) => r.recall_id < recall.recall_id);
+    for (const old of earlier) {
+      assert.ok(!text(html).includes(old.reason), `${recall.lesson_key} No. ${recall.recall_id} borrows No. ${old.recall_id}'s reason`);
+      assert.ok(!text(html).includes(old.premise_change), `${recall.lesson_key} No. ${recall.recall_id} borrows No. ${old.recall_id}'s premise change`);
+      assert.ok(sub.includes(`Amends No. 00${old.recall_id}`), sub);
+    }
+  }
+  const hook = text(notice(ctxOf("HOOK-58")));
+  assert.ok(hook.includes("HOOK-58 recalled: one lease class per relay type (webhook 7701, email 7707)."));
+  assert.ok(!hook.includes("PLAT-204") && !hook.includes("relays now compete"));
+  const tabs = Object.fromEntries(recalls.map((r) => [r.lesson_key, recallTab(r, ctxOf(r.lesson_key).scan)]));
+  assert.deepEqual(tabs, { "HOOK-58": "One lease class per relay type", "PAGE-9": "Cursor scans 50,676 rows" });
+});
 
 test("the held-at-submission legend names the recall revisions around it", () => {
   const t = text(renderBoard(ctxOf("HOOK-58")));
@@ -86,10 +130,10 @@ test("an early MAIL-77 hold shows its first v2 hold and its later v3 database ch
   assert.ok(t.includes("Claude Code and Codex"));
 });
 
-test("late Codex arrivals name the v2 recall they came after and the v3 sweep that held them", () => {
+test("the late Codex holds name the v2 recall they came after and the v3 sweep that held them", () => {
   const ctx = ctxOf("HOOK-58");
-  const row = ctx.part.arrivals.find((r) => r.decision_id === "d3_postorig_codex");
-  assert.ok(text(arrivalTag(row, details.get(row.decision_id), ctx)).includes("After No. 001 · v2"));
+  const row = ctx.part.held.find((r) => r.decision_id === "d3_postorig_codex");
+  assert.ok(text(heldTag(row, details.get(row.decision_id), ctx)).includes("After No. 001"));
   const t = text(drawerHTML(details.get("d3_postorig_codex"), ctx));
   assert.ok(t.includes("No. 001 · HOOK-58 v2") && t.includes("12:23"));
   assert.ok(t.includes("held 7 Dec · 13:04:04 UTC by No. 002 · HOOK-58 v3"));
@@ -122,7 +166,7 @@ test("the MAIL-77 fix copies a self-contained guarded transaction, kept apart fr
   for (const over of ["Every statement checks the lease", "can’t claim rows without the lease", "written into every statement"]) assert.ok(!t.includes(over) && !text(compareHTML(ctx, "MAIL-77")).includes(over), `still claims: ${over}`);
   const board = renderBoard(ctx);
   assert.equal((text(board).match(/Lease 7707 \(busy-skip tx\) · 0 duplicates/g) || []).length, 1, "the tested fix is stated once, on the strip under the rail");
-  assert.ok(!text(heldTag(ctx.part.held[0], details.get(ctx.part.held[0].decision_id), ctx, 0)).includes("Tested fix"));
+  assert.ok(!text(heldTag(ctx.part.held[0], details.get(ctx.part.held[0].decision_id), ctx)).includes("Tested fix"));
   assert.match(board, /<a class="fixstrip" href="#hold=MAIL-77" data-hold="MAIL-77">/);
 });
 
@@ -156,37 +200,20 @@ test("the early MAIL-77 drawer's lab step describes that run's own setup, not th
 
 test("an approved PAGE-9 run says its SQL does not depend on the recalled premise", () => {
   const ctx = ctxOf("PAGE-9");
-  const t = text(drawerHTML(details.get(ctx.part.arrivals.find((r) => r.new_verdict === "approve").decision_id), ctx));
+  const t = text(drawerHTML(details.get(ctx.part.spared.find((r) => r.card.after_recall).decision_id), ctx));
   assert.ok(t.includes("does not depend on the recalled premise"));
   assert.ok(!t.includes("does not use the lesson’s advice") && !t.includes("does not use the lesson's advice"));
 });
 
-test("before the recall, a green tag opens an approved receipt with the recall as a clearly marked look ahead", () => {
-  const ctx = ctxOf("HOOK-58");
-  for (const r of ctx.part.held) {
-    const html = drawerHTML(details.get(r.decision_id), ctx, { phase: "pre" });
-    assert.match(html, /<div class="state">Approved<\/div>/);
-    assert.doesNotMatch(html, /<div class="state">Hold<\/div>/);
-    const t = text(html);
-    assert.ok(t.includes("Before recall No. 002"));
-    assert.ok(t.indexOf("What happened when recalled →") < t.indexOf("Plain English"));
-  }
-});
-
-test("the HOOK-58 board tells No. 001 and No. 002 apart and keeps the pre-recall view in its own time", () => {
+test("the HOOK-58 board tells No. 001 and No. 002 apart and says which holds were decided before and after the first recall", () => {
   const ctx = ctxOf("HOOK-58");
   const html = renderBoard(ctx);
   const t = text(html);
   assert.ok(t.includes("No. 001 (v2, 12:23 UTC) first held 4 decisions on the usage test alone; No. 002 (v3, 13:00 UTC) amended it — one lease class per relay type (webhook 7701, email 7707) — swept all 28 and reran 15 on YugabyteDB: 6 failed, 9 passed; 13 had no applicable test."));
-  assert.ok(t.includes("Next: No. 002 (v3, 13:00 UTC) amends it — one lease class per relay type (webhook 7701, email 7707) — sweeps all 28 and reruns 15 on YugabyteDB; 13 have no applicable test."));
-  assert.ok(t.includes("Before recall No. 002 · HOOK-58"));
-  assert.ok(t.includes("24 agent decisions had read it by 13:00 UTC"));
-  assert.ok(t.includes("4 more, decided after the recall, join its sweep"));
-  assert.ok(t.includes("4 approved decisions from Claude Code and Codex built on HOOK-58"));
-  assert.ok(t.includes("First held 12:42 UTC by recall No. 001 (v2, usage test only). Recall No. 002 (v3) reran these 4 holds on YugabyteDB at 13:00–13:01 UTC."));
-  assert.equal((html.match(/class="mtag[^"]*\blater\b/g) || []).length, 4);
-  assert.ok(t.includes("Both post-recall runs are shown on the rail below."));
-  assert.ok(t.includes("the last 2 slots wait for runs decided after a recall"));
+  assert.ok(t.includes("6 approved decisions from Claude Code and Codex built on HOOK-58: 4 decided before No. 001 (7 Dec · 12:23 UTC) , 2 after it corrected the lesson."));
+  assert.ok(t.includes("4 were first held 12:42 UTC by recall No. 001 (v2, usage test only). Recall No. 002 (v3) reran these 6 holds on YugabyteDB at 13:00–13:04 UTC."));
+  assert.ok(text(renderBoard(ctxOf("PAGE-9"))).includes("8 approved decisions from Claude Code and Codex built on PAGE-9: all decided before No. 003 (7 Dec · 13:13 UTC) ."));
+  assert.equal((html.match(/class="mtag[^"]*\bafter\b/g) || []).length, 6);
 });
 
 test("the hero counts unverified holds, not false holds, and the spared rail separates tested from untested", () => {
@@ -203,17 +230,6 @@ test("the hero counts unverified holds, not false holds, and the spared rail sep
   assert.ok(!t.includes("fixes what was already approved"), "the proposition lives in the deck, not the footer");
 });
 
-test("a decision with a pull request links it on its tag and in its drawer, and never links a non-web URL", () => {
-  const ctx = ctxOf("HOOK-58");
-  const row = ctx.part.held[0];
-  const d = details.get(row.decision_id);
-  const withPr = (url) => ({ ...row, card: { ...row.card, pr_url: url } });
-  const pr = "https://github.com/acme/outbox/pull/42";
-  assert.ok(text(heldTag(withPr(pr), { ...d, card: { ...d.card, pr_url: pr } }, ctx, 0)).includes("PR #42"));
-  assert.ok(drawerHTML({ ...d, card: { ...d.card, pr_url: pr } }, ctx).includes(`<a href="${pr}"`));
-  assert.ok(!drawerHTML({ ...d, card: { ...d.card, pr_url: "javascript:alert(1)" } }, ctx).includes('href="javascript:'));
-});
-
 test("board and results copy claims approvals, not shipped releases, with real denominators", () => {
   const ctxs = recalls.map((r) => makeCtx({ results: snap.results, board: snap.board, sweep: sweepOf(r), details, recall: r }));
   const board = text(renderBoard(ctxs[0]));
@@ -227,7 +243,7 @@ test("board and results copy claims approvals, not shipped releases, with real d
 test("partition still covers every sweep row exactly once", () => {
   for (const r of recalls) {
     const p = partition(snap.board, sweepOf(r));
-    assert.equal(p.held.length + p.arrivals.length + p.spared.length + p.heldAtApproval.length, p.rows.length);
+    assert.equal(p.held.length + p.spared.length + p.heldAtApproval.length, p.rows.length);
   }
 });
 
@@ -251,32 +267,31 @@ test("results disclose the stale rank-0 replay, the window share and both baseli
 });
 
 const kinds = (groups) => Object.fromEntries(groups.map((g) => [g.kind, g.rows.length]));
-const cells = (svg) => Object.fromEntries(["hold", "late", "pending", "pass", "na", "submit"].map((k) => [k, (svg.match(new RegExp(`class="c ${k}\\b`, "g")) || []).length]).filter(([, n]) => n));
+const cells = (svg) => Object.fromEntries(["hold", "late", "pass", "na", "submit"].map((k) => [k, (svg.match(new RegExp(`class="c ${k}\\b`, "g")) || []).length]).filter(([, n]) => n));
 
-test("the HOOK-58 ledger draws four first holds, two later arrivals, and keeps passed reruns apart from untested decisions", () => {
+test("the HOOK-58 ledger draws four first holds, two later holds, and keeps passed reruns apart from untested decisions", () => {
   const ctx = ctxOf("HOOK-58");
-  const before = ledgerOf(ctx, ctx.part.rows, false);
-  const after = ledgerOf(ctx, ctx.part.rows, true);
-  assert.deepEqual(kinds(before), { hold: 4, pending: 2, pass: 9, na: 12, submit: 1 });
-  assert.deepEqual(kinds(after), { hold: 4, late: 2, pass: 9, na: 12, submit: 1 });
-  assert.equal(after.find((g) => g.kind === "pass").rows[0].decision_id, "d3_postorig_claude");
-  for (const [arrived, want] of [[null, kinds(before)], [ctx.part.arrivals, kinds(after)]]) {
-    const html = tallyBlock(ctx, tallyOf(ctx.part, arrived));
-    const svg = /<svg class="lg" [\s\S]*?<\/svg>/.exec(html)[0];
-    assert.deepEqual(cells(svg), want);
-    assert.equal((svg.match(/class="c pass fix"/g) || []).length, 1);
-    assert.match(svg, /class="arc"/);
-  }
-  const legend = text(/<p class="sum"[\s\S]*?<\/p>/.exec(tallyBlock(ctx, tallyOf(ctx.part, ctx.part.arrivals)))[0]).trim();
+  const groups = ledgerOf(ctx, ctx.part.rows);
+  assert.deepEqual(kinds(groups), { hold: 4, late: 2, pass: 9, na: 12, submit: 1 });
+  assert.equal(groups.find((g) => g.kind === "pass").rows[0].decision_id, "d3_postorig_claude");
+  const html = tallyBlock(ctx);
+  const svg = /<svg class="lg" [\s\S]*?<\/svg>/.exec(html)[0];
+  assert.deepEqual(cells(svg), kinds(groups));
+  assert.equal((svg.match(/class="c pass fix"/g) || []).length, 1);
+  assert.match(svg, /class="arc"/);
+  const legend = text(/<p class="sum"[\s\S]*?<\/p>/.exec(html)[0]).trim();
   assert.equal(legend, "4 first holds + 2 held after No. 001 · 9 passed the rerun + 12 no applicable test · 1 held at submit = 28 decisions in the No. 002 sweep .");
   const page = ctxOf("PAGE-9");
-  assert.deepEqual(kinds(ledgerOf(page, page.part.rows, true)), { hold: 8, pass: 2 });
+  assert.deepEqual(kinds(ledgerOf(page, page.part.rows)), { hold: 8, pass: 2 });
 });
 
-test("MAIL-77 has one comparison: the failing decision, the lesson version the spared agent read, and the tested fix", () => {
+test("a ticket-level comparison shows the earliest hold and labels it as the example", () => {
   const ctx = ctxOf("HOOK-58");
   const cmp = comparisonOf(ctx, "MAIL-77");
   assert.equal(cmp.failing.card.decision_id, "meko_t2_1");
+  assert.equal(cmp.exact, false);
+  assert.ok(text(compareHTML(ctx, "MAIL-77")).includes("Example hold: the earliest of 6 on MAIL-77 · recorded run 7 Dec 2026"));
+  assert.ok(text(compareHTML(ctxOf("PAGE-9"), "AUDIT-88")).includes("Example hold: the earliest of 8 on AUDIT-88"));
   assert.equal(cmp.spared.card.decision_id, "d3_postorig_claude");
   assert.equal(cmp.failing.receipt.outcome, "fail");
   assert.equal(cmp.spared.receipt.outcome, "pass");
@@ -311,11 +326,84 @@ test("MAIL-77 has one comparison: the failing decision, the lesson version the s
   assert.ok(text(page).includes("on AUDIT-94") && text(page).includes("50,676"));
 });
 
+const measureOf = (v) => {
+  const c = relayCollision(v);
+  if (c) return `${c.dup.toLocaleString("en-US")} of ${c.sent.toLocaleString("en-US")} sends duplicated`;
+  const s = scanDepth(v);
+  return `${s.candidate.rows.toLocaleString("en-US")} rows read for a ${s.page}-row page`;
+};
+
+test("each of the 14 held receipts opens a comparison of itself: its own run, SQL, measurement and lesson read", () => {
+  let seen = 0;
+  let wouldHaveSwapped = 0;
+  for (const key of ["HOOK-58", "PAGE-9"]) {
+    const ctx = ctxOf(key);
+    for (const row of ctx.part.held) {
+      const id = row.decision_id;
+      const d = details.get(id);
+      const receipt = drawerHTML(d, ctx);
+      assert.ok(receipt.includes(`<a class="cmplink" href="#hold=${encodeURIComponent(id)}" data-hold="${id}">`), `${id} receipt links another comparison`);
+      const cmp = comparisonOf(ctx, id);
+      assert.equal(cmp.exact, true, id);
+      assert.equal(cmp.failing.card.decision_id, id);
+      const v = verificationFor(d, ctx.recall.recall_id);
+      assert.equal(cmp.failing.verification.verification_id, v.verification_id, id);
+      const html = compareHTML(ctx, id);
+      const fail = /<li class="cp fail">[\s\S]*?<\/li>/.exec(html)[0];
+      const t = text(fail);
+      assert.ok(t.includes("This failing decision"), id);
+      assert.ok(t.includes(`verification #${v.verification_id}`), `${id} shows another verification`);
+      assert.ok(t.includes(measureOf(v)), `${id} shows another measurement: ${t}`);
+      assert.deepEqual(pres(fail), [d.candidate_sql.replace(/\s+$/, "")], `${id} shows another decision's SQL`);
+      assert.match(fail, new RegExp(`<button class="btn" data-card="${id}">Full receipt`));
+      const read = lessonSeen(d, ctx);
+      assert.ok(t.includes(`${key} v${read.version} ${read.hash.slice(0, 8)} at rank ${read.memory.rank}`), `${id} read line: ${t}`);
+      assert.equal(/Read the corrected/.test(t), read.corrected, `${id} stale-versus-corrected read`);
+      assert.ok(text(html).includes("This hold, start to finish"), id);
+      assert.match(html, new RegExp(`The failed decision read v${read.version}; the spared agent read v\\d+\\.`));
+      if (comparisonOf(ctx, row.card.ticket).failing.card.decision_id !== id) wouldHaveSwapped++;
+      seen++;
+    }
+  }
+  assert.equal(seen, 14);
+  assert.equal(wouldHaveSwapped, 12, "the twelve receipts a ticket-keyed comparison would have swapped for another run");
+  const hook = ctxOf("HOOK-58");
+  const fourth = text(compareHTML(hook, "codexmeko_t2_2"));
+  assert.ok(fourth.includes("200 of 600 sends duplicated") && fourth.includes("verification #26") && !fourth.includes("300 of 600"));
+  const slip = text(compareHTML(hook, "d3_postorig_codex"));
+  for (const s of ["the corrected lesson, ignored and then followed", "Codex read the corrected HOOK-58 v2 after recall No. 001, still submitted the old claim on MAIL-77 and was approved. No. 002 reran it and held it.", "Read the corrected HOOK-58 v2 f6eec264 at rank 0 in Meko after No. 001", "verification #40", "read by the failed decision · read by the spared agent"]) assert.ok(slip.includes(s), `slip comparison missing: ${s}`);
+  assert.equal(comparisonOf(hook, "d3_postorig_claude"), null, "an approved decision has no hold comparison");
+});
+
+test("a live ledger's comparison does not call itself a recorded replay", () => {
+  const recall = byKey("HOOK-58");
+  const live = makeCtx({ results: snap.results, board: { ...snap.board, mode: "live" }, sweep: sweepOf(recall), details, recall });
+  const t = text(compareHTML(live, "meko_t2_1"));
+  assert.ok(t.includes("live ledger 7 Dec 2026") && t.includes("Read from the live AMP ledger"));
+  assert.ok(!t.includes("recorded run 7 Dec") && !t.includes("Replayed from the recorded AMP ledger") && !t.includes("Nothing on this page runs live"));
+});
+
+test("every decision row in the results report links straight to that decision's receipt", () => {
+  const ctxs = recalls.map((r) => ctxOf(r.lesson_key));
+  const html = renderResults({ results: snap.results, board: snap.board, details, recalls, sweeps: new Map(ctxs.map((c) => [c.recall.recall_id, c.part.rows])) });
+  const links = [...html.matchAll(/<a class="rlink" href="([^"]+)" data-nav aria-label="([^"]+)">/g)].map((m) => ({ href: m[1].replace(/&amp;/g, "&"), label: m[2] }));
+  const late = snap.board.cards.filter((c) => c.after_recall);
+  assert.equal(links.length, late.length);
+  assert.equal(links.length, 10);
+  for (const card of late) {
+    const owner = ctxs.find((c) => c.part.rows.some((r) => r.decision_id === card.decision_id));
+    const href = boardPath(recalls, { recall: owner.recall, open: card.decision_id });
+    assert.equal(links.filter((l) => l.href === href).length, 1, `${card.decision_id} has no link to ${href}`);
+  }
+  assert.ok(links.some((l) => l.href === "/?open=d3_postorig_codex" && l.label === "MAIL-77, Codex, decided 7 Dec · 12:24:31 UTC: open receipt"));
+  assert.ok(links.some((l) => l.href === "/?recall=PAGE-9&open=audit-94-codex-20261207T131415-47ff"));
+});
+
 test("the MAIL-77 comparison counts a passed rerun and “no applicable test” as different outcomes", () => {
   const ctx = ctxOf("HOOK-58");
   const cmp = comparisonOf(ctx, "MAIL-77");
   assert.equal(cmp.rows.length, 12);
-  assert.deepEqual(kinds(ledgerOf(ctx, cmp.rows, true)), { hold: 4, late: 2, pass: 5, submit: 1 });
+  assert.deepEqual(kinds(ledgerOf(ctx, cmp.rows)), { hold: 4, late: 2, pass: 5, submit: 1 });
   const html = compareHTML(ctx, "MAIL-77");
   const rows = [...html.matchAll(/<li><span class="outcome (\w+)">[\s\S]*?<\/span><b>(\d+)<\/b><span>([\s\S]*?)<\/span><\/li>/g)].map((m) => [m[1], Number(m[2]), text(m[3]).trim()]);
   assert.deepEqual(rows.map((r) => r.slice(0, 2)), [["fail", 6], ["pass", 5], ["not_applicable", 1]]);
@@ -354,9 +442,9 @@ test("the opening board keeps secondary record behind one disclosure", () => {
   assert.equal((html.match(/<details/g) || []).length, 1);
   const rec = /<details class="rec">[\s\S]*?<\/details>/.exec(html)[0];
   for (const s of ["No. 001 (v2, 12:23 UTC)", "unverified holds", "See the receipts", "Knowledge", "Trace", "Evidence"]) assert.ok(text(rec).includes(s), s);
-  const notice = /<section class="notice"[\s\S]*?<\/section>/.exec(html)[0];
-  for (const s of ["No. 001 (v2, 12:23 UTC)", "Knowledge", "precision"]) assert.ok(!text(notice).includes(s), `notice still carries ${s}`);
-  assert.ok(text(notice).includes("Meko memory ee971ced 101b540d → f6eec264 → f7dd5c4b"));
+  const hero = /<section class="notice"[\s\S]*?<\/section>/.exec(html)[0];
+  for (const s of ["first held 4 decisions", "Knowledge", "precision"]) assert.ok(!text(hero).includes(s), `notice still carries ${s}`);
+  assert.ok(text(hero).includes("Meko memory ee971ced 101b540d → f6eec264 → f7dd5c4b"));
   assert.ok(!html.includes('class="stub"'));
 });
 
@@ -368,10 +456,8 @@ test("no board says every swept decision was rerun: swept and YugabyteDB-tested 
     assert.doesNotMatch(text(html), /rer[au]ns? all|rer[au]ns? each|rer[au]n every/i, key);
   }
   const rec = /<details class="rec">[\s\S]*?<\/details>/.exec(renderBoard(ctxOf("HOOK-58")))[0];
-  const pre = text(/<span class="ph-pre">([\s\S]*?)<\/span><span class="ph-post">/.exec(rec)[1]);
-  const post = text(/<span class="ph-post">([\s\S]*?)<\/span><\/p>/.exec(rec)[1]);
-  assert.ok(pre.endsWith("sweeps all 28 and reruns 15 on YugabyteDB; 13 have no applicable test."), pre);
-  assert.ok(post.endsWith("swept all 28 and reran 15 on YugabyteDB: 6 failed, 9 passed; 13 had no applicable test."), post);
+  const hist = text(/<p class="hist">([\s\S]*?)<\/p>/.exec(rec)[1]);
+  assert.ok(hist.endsWith("swept all 28 and reran 15 on YugabyteDB: 6 failed, 9 passed; 13 had no applicable test."), hist);
 });
 
 const ownRead = (d, lesson) =>
@@ -399,10 +485,10 @@ test("every receipt, tag and mini tag takes the memory id, hash, query, rank and
       assert.ok(html.includes(`<dd class="q">“${own.query.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;")}”</dd>`), `${r.decision_id} query`);
       const ranks = [...t.matchAll(/(?:at|corrected lesson at|HOOK-58 at|PAGE-9 at) rank (\d+)/g)].map((m) => Number(m[1]));
       assert.ok(ranks.length && ranks.every((x) => x === own.rank), `${r.decision_id} states rank ${[...new Set(ranks)]}, its memory row says ${own.rank}`);
-      const face = new RegExp(`data-card="${r.decision_id}"[\\s\\S]*?</button>`).exec(board + ctx.part.arrivals.filter((a) => a.decision_id === r.decision_id).map((a) => arrivalTag(a, d, ctx)).join(""))[0];
+      const face = new RegExp(`data-card="${r.decision_id}"[\\s\\S]*?</button>`).exec(board)[0];
       const faceRanks = [...text(face).matchAll(/rank (\d+)/g)].map((m) => Number(m[1]));
       assert.ok(faceRanks.length && faceRanks.every((x) => x === own.rank), `${r.decision_id} tag says rank ${faceRanks}, its memory row says ${own.rank}`);
-      if (/class="tag /.test(face)) assert.ok(text(face).includes(hash8), `${r.decision_id} tag hash`);
+      if (/class="face"/.test(face)) assert.ok(text(face).includes(hash8), `${r.decision_id} tag hash`);
       const agg = d.card.lessons_read.find((l) => l.lesson_key === key).best_rank;
       const loose = d.lineage.filter((l) => l.lesson_key === key && l.item_kind === "memory").sort((a, b) => a.rank - b.rank || b.score - a.score)[0];
       if (agg !== own.rank || loose.item_id !== own.item_id) moved.push(r.decision_id);
@@ -416,12 +502,11 @@ test("every receipt, tag and mini tag takes the memory id, hash, query, rank and
   assert.ok(!t.includes("3e19ca50") && !t.includes("0.621"));
 });
 
-test("a held tag's accessible name follows the phase: approved before the recall, on hold after", () => {
+test("a held tag's accessible name says it is on hold, when it was decided and on which side of the recall", () => {
   const ctx = ctxOf("HOOK-58");
-  const row = ctx.part.held[0];
-  const html = heldTag(row, details.get(row.decision_id), ctx, 0);
-  assert.match(html, /data-pre="MAIL-77, Claude Code, approved: open trace"/);
-  assert.match(html, /data-post="MAIL-77, Claude Code, on hold: open trace"/);
+  const tag = (id) => heldTag(ctx.part.held.find((r) => r.decision_id === id), details.get(id), ctx);
+  assert.match(tag("meko_t2_1"), /aria-label="MAIL-77, Claude Code, on hold, decided 2 Dec · 20:27:10 UTC, before recall No\. 001: open trace"/);
+  assert.match(tag("d3_postorig2_codex"), /aria-label="MAIL-77, Codex, on hold, decided 7 Dec · 12:26:10 UTC, after recall No\. 001: open trace"/);
 });
 
 test("every displayed SQL block is the stored decision's SQL, character for character", () => {

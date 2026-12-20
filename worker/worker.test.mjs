@@ -65,6 +65,21 @@ test("/ and /results both serve the single-page shell", async () => {
   }
 });
 
+test("run targets come from the ticket catalog for a lesson's latest recall, not from the runs already recorded", async () => {
+  const fresh = JSON.parse(snapText);
+  fresh.board.cards = fresh.board.cards.filter((c) => !c.after_recall);
+  fresh.decisions = Object.fromEntries(Object.entries(fresh.decisions).filter(([, d]) => !d.card.after_recall));
+  const { handleApi } = await import(`./index.js?fresh-setup=${Date.now()}`);
+  const read = async (id) => (await handleApi(new Request(`https://demo.example/api/recalls/${id}`), { ASSETS: { fetch: async () => new Response(JSON.stringify(fresh)) } })).json();
+  const hook = await read(2);
+  assert.ok(hook.sweep.length > 0 && hook.sweep.every((s) => fresh.decisions[s.decision_id]));
+  const pairs = (tickets) => tickets.flatMap((ticket) => ["claude_code", "codex"].map((tool) => ({ ticket, tool })));
+  assert.deepEqual(hook.run_targets, pairs(["MAIL-77", "HOOK-61"]));
+  assert.deepEqual((await read(3)).run_targets, pairs(["AUDIT-88", "AUDIT-94"]));
+  assert.deepEqual((await read(1)).run_targets, [], "a superseded recall sweeps no new run");
+  for (const t of [...hook.run_targets, ...(await read(3)).run_targets]) assert.equal((await post("/api/simulate-post-recall", t)).status, 200, JSON.stringify(t));
+});
+
 const contract = JSON.parse(await readFile(new URL("../tests/api_contract.json", import.meta.url), "utf8"));
 
 test("the Worker honours the shared API contract", async () => {

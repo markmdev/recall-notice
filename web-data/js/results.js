@@ -1,5 +1,6 @@
-import { esc, num, pct, plural, score3, shortHash, toolName, utc } from "./fmt.js";
-import { baselineOf, baselineText, chunkVersion, hashChain, lessonOf, lessonSeen, outcomeSplit, postRecallRuns, recallChain, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
+import { esc, num, parseTime, pct, plural, score3, shortHash, toolName, utc, utcDay } from "./fmt.js";
+import { baselineOf, baselineText, boardPath, chunkVersion, hashChain, lessonOf, lessonSeen, outcomeSplit, postRecallRuns, recallChain, recallHeld, recallNo, recallsAround, scanDepth, selfLearning } from "./model.js";
+import { ICON } from "./board.js";
 
 const td = (label, html, cls = "") => `<td data-label="${esc(label)}"${cls ? ` class="${cls}"` : ""}><span>${html}</span></td>`;
 const arrowSvg = `<svg width="18" height="14" viewBox="0 0 18 14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 7h15M11 2l5 5-5 5"/></svg>`;
@@ -21,7 +22,7 @@ function precisionSection(results, recalls, sweeps) {
       if (!p) return "";
       const sweep = sweeps.get(r.recall_id) || [];
       const split = outcomeSplit(sweep);
-      const flips = sweep.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold").length;
+      const flips = sweep.filter(recallHeld).length;
       const atSubmit = sweep.filter((s) => s.old_verdict === "hold" && s.new_verdict === "hold").length;
       const falseRetrieval = p.flagged_by_retrieval - p.true_flags;
       const byTicket = new Map();
@@ -30,7 +31,7 @@ function precisionSection(results, recalls, sweeps) {
         const row = byTicket.get(t) || { n: 0, relied: 0, held: 0, fail: 0, pass: 0, na: 0 };
         row.n++;
         row.relied += s.relied ? 1 : 0;
-        row.held += s.old_verdict === "approve" && s.new_verdict === "hold" ? 1 : 0;
+        row.held += recallHeld(s) ? 1 : 0;
         row.fail += s.outcome === "fail" ? 1 : 0;
         row.pass += s.outcome === "pass" ? 1 : 0;
         row.na += s.outcome === "not_applicable" ? 1 : 0;
@@ -66,7 +67,7 @@ function precisionSection(results, recalls, sweeps) {
 const tableRate = (v) => Object.values(v?.metrics?.tables || {}).reduce((s, t) => s + t.distinct_rows_sent, 0) / v.metrics.wall_s;
 const turnAways = (v) => (v?.metrics?.relays || []).reduce((s, r) => s + (r.lease_busy_skips || 0), 0);
 
-function propagationSection(results, board, details) {
+function propagationSection(results, board, details, receiptHref) {
   const runs = postRecallRuns(board, details, results.recalls.map((r) => r.recall_id));
   const ev = (re) => results.lesson_evidence.find((v) => re.test(v.scenario));
   const shared = ev(/HOOK-58 .*class 7707, webhook relay class 7707/);
@@ -125,14 +126,17 @@ function propagationSection(results, board, details) {
         .join("<br>");
       const v = card.verdict;
       const pill = v === "approve" ? `<span class="pill g">approve</span>` : card.flipped_by_recall_id != null ? `<span class="pill r">held</span>` : `<span class="pill k">held at submit</span>`;
-      return `<tr class="${v === "approve" ? "" : "y"}">${td("Decision", `<b>${esc(card.ticket)}</b> · ${toolName(card.tool)}`, "lead")}${td("Decided", utc(card.decided_at, { seconds: true }))}${td("Read", read || "—")}${td("Rerun", receipt?.outcome === "not_applicable" ? `not rerun: ${esc(receipt.summary)}` : esc(receipt?.summary || "—"))}${td("Verdict", pill)}</tr>`;
+      const name = `<span><b>${esc(card.ticket)}</b> · ${toolName(card.tool)}</span>`;
+      const href = receiptHref(card.decision_id);
+      const lead = href ? `<a class="rlink" href="${esc(href)}" data-nav aria-label="${esc(`${card.ticket}, ${toolName(card.tool)}, decided ${utc(card.decided_at, { seconds: true })}: open receipt`)}">${name}${ICON.arrow}</a>` : name;
+      return `<tr class="${v === "approve" ? "" : "y"}">${td("Decision", lead, "lead")}${td("Decided", utc(card.decided_at, { seconds: true }))}${td("Read", read || "—")}${td("Rerun", receipt?.outcome === "not_applicable" ? `not rerun: ${esc(receipt.summary)}` : esc(receipt?.summary || "—"))}${td("Verdict", pill)}</tr>`;
     })
     .join("");
   return `<section class="sec"><h2><i>2</i>After the recall: who listened</h2>
     <p class="lead">Fixing the memory fixes tomorrow. These are the fresh agent runs decided after a recall, reading the same datapack. Each went through the same sweep: a YugabyteDB rerun wherever a database test applied.</p>
     <div class="prop">${blocks.join("")}</div>
     <div class="tbox"><table><thead><tr><th>Decision</th><th>Decided</th><th>Read</th><th>Database test</th><th>Verdict</th></tr></thead><tbody>${rows}</tbody></table></div>
-    <p class="tcap">Fresh agents from an empty directory with Meko as their only tool. Claude Code ran headless with a strict MCP config; Codex ran read-only with web search off.</p></section>`;
+    <p class="tcap">Each decision opens its receipt on the release board. Fresh agents from an empty directory with Meko as their only tool. Claude Code ran headless with a strict MCP config; Codex ran read-only with web search off.</p></section>`;
 }
 
 function staleNote(results, stale) {
@@ -241,10 +245,11 @@ function lessonsSection(results) {
     <div class="tbox"><table><thead><tr><th>Lesson</th><th>Team</th><th class="n">Version</th><th>Status</th><th>Source</th><th class="n">Decisions retrieving</th><th>Evidence runs</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
 }
 
-function limitsSection(mode, gaps) {
+function limitsSection(results, gaps) {
+  const day = `${utcDay(results.as_of)} ${parseTime(results.as_of)?.getUTCFullYear() ?? ""}`.trim();
   return `<section class="sec"><h2><i>6</i>Limits we publish</h2>
     <ul class="limits">
-      <li>${mode === "recorded" ? "This page replays the recorded AMP and Meko run of 7 December 2026. Issue recall and Simulate post-recall agent return the stored runs; nothing here is live." : "This page reads the live AMP ledger. Simulate post-recall agent starts a real Claude Code or Codex run against Meko and reruns its SQL."}</li>
+      <li>${results.mode === "recorded" ? `This page shows the recorded AMP and Meko run of ${day}. Nothing on it starts an agent or issues a recall.` : "This page reads the live AMP ledger. Run live agent on the release board starts a real Claude Code or Codex run against Meko and reruns its SQL; nothing starts on its own."}</li>
       <li>The lab is one YugabyteDB container, not a cluster. The relay drawing on each tag is a batch-count schematic: it counts each relay’s batches and splits sends into distinct and duplicate. Receipts store per-relay totals, the longest claim and the run’s wall time, not per-batch times, so nothing is drawn to time.</li>
       <li>Approved means the lab’s approval check passed a decision onto the release board. No decision here links to a merged pull request or a production release.</li>
       <li>The usage tests know two failure shapes: row-lock claims with no lease, and row-value cursors on hash-sharded tables. A new kind of lesson needs a new test and verifier.</li>
@@ -267,18 +272,20 @@ function sweepGaps(results, recalls, sweeps) {
 
 export function renderResults({ results, board, details, recalls, sweeps }) {
   const rows = recalls.flatMap((r) => sweeps.get(r.recall_id) || []);
-  const flips = rows.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold");
+  const flips = rows.filter(recallHeld);
+  const owner = new Map(recalls.flatMap((r) => (sweeps.get(r.recall_id) || []).map((s) => [s.decision_id, r])));
+  const receiptHref = (id) => (owner.has(id) ? boardPath(recalls, { recall: owner.get(id), open: id }) : null);
   const falseHolds = flips.filter((s) => s.outcome !== "fail").length;
   return `<div class="rep">
-    <div class="band"><div class="row"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(recalls.length)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div></div>
+    <div class="band"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(recalls.length)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div>
     <header><h1>The receipts behind every tag.</h1>
       <p class="sub">${plural(recalls.length, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} recall holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response, or is computed from them.</p></header>
     ${precisionSection(results, recalls, sweeps)}
-    ${propagationSection(results, board, details)}
+    ${propagationSection(results, board, details, receiptHref)}
     ${selfLearningSection(results, details)}
     ${partsSection(results)}
     ${lessonsSection(results)}
-    ${limitsSection(results.mode, sweepGaps(results, recalls, sweeps))}
+    ${limitsSection(results, sweepGaps(results, recalls, sweeps))}
   </div>`;
 }
 

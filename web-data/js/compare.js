@@ -1,7 +1,7 @@
 import { esc, num, parseTime, plural, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
 import { comparisonOf, guardedClaim, hashChain, ledgerOf, lessonSeen, outcomeSplit, recallNo, recallsAround, relayCollision, scanDepth } from "./model.js";
 import { collisionSVG, ledgerSVG, scanSVG, versionTrackSVG } from "./viz.js";
-import { ICON, ledgerLabel, ledgerLegend } from "./board.js";
+import { ICON, ledgerLabel, ledgerLegend, reasonText } from "./board.js";
 import { badPatterns, markSql, outcomeMark } from "./drawer.js";
 
 function measure(v) {
@@ -23,10 +23,11 @@ function versionsOf(ctx) {
 function lessonPanel(ctx, failRead, fixRead) {
   const { chain, lesson, recall } = ctx;
   const read = chain.find((r) => r.version === fixRead.version) || null;
+  const failedOn = (version) => (version === failRead.version ? " · read by the failed decision" : "");
   const steps = chain
     .map((r) => {
       const mine = r === read;
-      return `<li class="${mine ? "mine" : ""}"><span class="lv">v${r.version}</span><p><b>${esc(r.reason.replace(/^v\d+ amendment:\s*/i, ""))}.</b> ${esc(r.premise_change.replace(/\s*->\s*/g, " → "))}.<small>${recallNo(r.recall_id)} · ${utc(r.recalled_at)} · hash <code>${shortHash(r.memory_hash_after)}</code>${mine ? " · read by the spared agent" : ""}${r.memory_hash_after === lesson.memory_hash ? " · current" : ""}</small></p></li>`;
+      return `<li class="${mine ? "mine" : ""}"><span class="lv">v${r.version}</span><p><b>${esc(reasonText(r))}.</b> ${esc(r.premise_change.replace(/\s*->\s*/g, " → "))}.<small>${recallNo(r.recall_id)} · ${utc(r.recalled_at)} · hash <code>${shortHash(r.memory_hash_after)}</code>${failedOn(r.version)}${mine ? " · read by the spared agent" : ""}${r.memory_hash_after === lesson.memory_hash ? " · current" : ""}</small></p></li>`;
     })
     .join("");
   const head = read || recall;
@@ -36,7 +37,7 @@ function lessonPanel(ctx, failRead, fixRead) {
       <p class="lead">Meko memory <code>${shortHash(lesson.meko_memory_id)}</code>: one id, corrected in place. Each agent’s read is pinned by the hash it saw.</p>
       ${versionTrackSVG(versionsOf(ctx), { failed: failRead.version, fixed: fixRead.version })}
       <ol class="lsteps">
-        <li><span class="lv">v${chain[0].version - 1}</span><p><s>${esc(lesson.premise)}</s><small>hash <code>${shortHash(chain[0].memory_hash_before)}</code> · read by the failed decision</small></p></li>
+        <li><span class="lv">v${chain[0].version - 1}</span><p><s>${esc(lesson.premise)}</s><small>hash <code>${shortHash(chain[0].memory_hash_before)}</code>${failedOn(chain[0].version - 1)}</small></p></li>
         ${steps}
       </ol>
       <p class="fine">Spared agent’s read: rank ${fixRead.memory.rank}, score ${score3(fixRead.memory.score)}${fixRead.kb ? `; knowledge chunk <code>${shortHash(fixRead.kb.item_id)}</code> rerank ${score3(fixRead.kb.score)}` : ""}. As recorded: each version’s hash and the recall’s reason and premise change. The ledger stores what agents retrieved, not the lesson’s full text.</p>
@@ -56,10 +57,10 @@ function outcomeList(ctx, cmp) {
   return `<ul class="outs">${rows.join("")}</ul>`;
 }
 
-export function compareHTML(ctx, ticket) {
-  const cmp = comparisonOf(ctx, ticket);
+export function compareHTML(ctx, ref) {
+  const cmp = comparisonOf(ctx, ref);
   if (!cmp) return "";
-  const { failing, spared } = cmp;
+  const { failing, spared, ticket } = cmp;
   const L = ctx.recall.lesson_key;
   const failRead = lessonSeen(failing.detail, ctx);
   const fixRead = lessonSeen(spared.detail, ctx);
@@ -68,20 +69,33 @@ export function compareHTML(ctx, ticket) {
   const guarded = guardedClaim(spared.detail.candidate_sql);
   const elsewhere = spared.card.ticket !== ticket ? ` on ${esc(spared.card.ticket)}` : "";
   const after = recallsAround(ctx.chain, spared.card.decided_at).before;
-  const groups = ledgerOf(ctx, cmp.rows, true);
+  const slipAfter = failRead.corrected ? recallsAround(ctx.chain, failing.card.decided_at).before : null;
+  const heldBy = ctx.chain.find((r) => r.recall_id === failing.receipt?.recall_id) || ctx.recall;
+  const groups = ledgerOf(ctx, cmp.rows);
   const names = cmp.tickets.map(esc).join(" and ");
+  const failTool = toolName(failing.card.tool);
+  const fixTool = toolName(spared.card.tool);
+  const source = `${ctx.live ? "live ledger" : "recorded run"} ${utcDay(ctx.recall.recalled_at)} ${parseTime(ctx.recall.recalled_at).getUTCFullYear()}`;
+  const which = cmp.exact ? "This hold, start to finish" : cmp.peers > 1 ? `Example hold: the earliest of ${num(cmp.peers)} on ${esc(ticket)}` : "One hold, start to finish";
+  const sameRead = fixRead.version === failRead.version ? `the same corrected v${fixRead.version}` : `the corrected v${fixRead.version}`;
+  const lede = slipAfter
+    ? `${failTool} read the corrected ${esc(L)} v${failRead.version} after recall ${recallNo(slipAfter.recall_id)}, still submitted the old claim on ${esc(ticket)} and was approved. ${recallNo(heldBy.recall_id)} reran it and held it. ${fixTool} read ${sameRead}${elsewhere}, and the YugabyteDB rerun that fails the first passes the second.`
+    : `${failTool} built ${esc(ticket)} on ${esc(L)} v${failRead.version} and was approved. The lesson was recalled. A later ${fixTool} run read the corrected v${fixRead.version}${elsewhere}, and the YugabyteDB rerun that fails the first passes the second.`;
+  const failLead = slipAfter
+    ? `Read the <b>corrected ${esc(L)} v${failRead.version}</b> <code>${shortHash(failRead.hash)}</code> at rank ${failRead.memory.rank} in Meko after ${recallNo(slipAfter.recall_id)}, was approved anyway, and was held when ${recallNo(heldBy.recall_id)} reran it.`
+    : `Read <b>${esc(L)} v${failRead.version}</b> <code>${shortHash(failRead.hash)}</code> at rank ${failRead.memory.rank} in Meko, was approved, and was held when the recall reran it.`;
   return `<div class="chead"><button class="close" data-close aria-label="Close comparison"><svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12"/></svg></button>
-      <p class="ck">One hold, start to finish · recorded run ${utcDay(ctx.recall.recalled_at)} ${parseTime(ctx.recall.recalled_at).getUTCFullYear()}</p>
-      <h2>${esc(ticket)}: <span>the same lesson, before and after its recall.</span></h2>
-      <p class="clede">${toolName(failing.card.tool)} built ${esc(ticket)} on ${esc(L)} v${failRead.version} and was approved. The lesson was recalled. A later ${toolName(spared.card.tool)} run read the corrected v${fixRead.version}${elsewhere}, and the YugabyteDB rerun that fails the first passes the second.</p>
+      <p class="ck">${which} · ${source}</p>
+      <h2>${esc(ticket)}: <span>${slipAfter ? "the corrected lesson, ignored and then followed." : "the same lesson, before and after its recall."}</span></h2>
+      <p class="clede">${lede}</p>
       <button class="btn share" data-copy="link" aria-label="Copy link to this comparison">${ICON.link}<span>Copy link</span></button>
     </div>
     <div class="cscroll">
       <ol class="cmp">
         <li class="cp fail">
-          <div class="cph hold"><span class="step">1 · The failing decision</span><span class="state">Hold</span><span class="who"><b>${toolName(failing.card.tool)}</b> · ${utc(failing.card.decided_at)}</span></div>
+          <div class="cph hold"><span class="step">1 · ${cmp.exact ? "This failing decision" : "The failing decision"}</span><span class="state">Hold</span><span class="who"><b>${failTool}</b> · ${utc(failing.card.decided_at, { seconds: true })}</span></div>
           <div class="cpb">
-            <p class="lead">Read <b>${esc(L)} v${failRead.version}</b> <code>${shortHash(failRead.hash)}</code> at rank ${failRead.memory.rank} in Meko, was approved, and was held when the recall reran it.</p>
+            <p class="lead">${failLead}</p>
             <pre>${markSql(failing.detail.candidate_sql, { bad: badPatterns(failing.detail.candidate_sql) })}</pre>
             <div class="meas y">${outcomeMark(failing.receipt?.outcome)}<span class="big">${fm.big}</span><span class="viz">${fm.svg}</span>${stamp(failing.verification)}</div>
             <button class="btn" data-card="${esc(failing.card.decision_id)}">Full receipt${ICON.arrow}</button>
@@ -89,7 +103,7 @@ export function compareHTML(ctx, ticket) {
         </li>
         ${lessonPanel(ctx, failRead, fixRead)}
         <li class="cp fix">
-          <div class="cph ok"><span class="step">3 · The spared agent’s tested fix</span><span class="state">Approved</span><span class="who"><b>${toolName(spared.card.tool)}</b>${elsewhere} · ${utc(spared.card.decided_at)}${after ? ` · after ${recallNo(after.recall_id)}` : ""}</span></div>
+          <div class="cph ok"><span class="step">3 · The spared agent’s tested fix</span><span class="state">Approved</span><span class="who"><b>${fixTool}</b>${elsewhere} · ${utc(spared.card.decided_at, { seconds: true })}${after ? ` · after ${recallNo(after.recall_id)}` : ""}</span></div>
           <div class="cpb">
             <p class="lead">Read <b>${esc(L)} v${fixRead.version}</b> <code>${shortHash(fixRead.hash)}</code> at rank ${fixRead.memory.rank}, and submitted SQL that the same rerun passes.</p>
             <pre>${markSql(spared.detail.candidate_sql, { baseline: failing.detail.candidate_sql })}</pre>
@@ -105,6 +119,6 @@ export function compareHTML(ctx, ticket) {
         <p class="sum">${ledgerLegend(ctx, groups)} = <b>${num(cmp.rows.length)}</b> decisions.</p>
         ${outcomeList(ctx, cmp)}
       </section>
-      <p class="srcs">Replayed from the recorded AMP ledger: decisions <code>${esc(failing.card.decision_id)}</code> and <code>${esc(spared.card.decision_id)}</code>, their lineage in <code>recall.lineage</code>, receipts in <code>recall.reruns</code> and measurements in <code>recall.verifications</code>. Nothing on this page runs live.</p>
+      <p class="srcs">${ctx.live ? "Read from the live AMP ledger" : "Replayed from the recorded AMP ledger"}: decisions <code>${esc(failing.card.decision_id)}</code> and <code>${esc(spared.card.decision_id)}</code>, their lineage in <code>recall.lineage</code>, receipts in <code>recall.reruns</code> and measurements in <code>recall.verifications</code>.${ctx.live ? "" : " Nothing on this page runs live."}</p>
     </div>`;
 }

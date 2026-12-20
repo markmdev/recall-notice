@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from recall_notice import snapshot
-from recall_notice.api import create_app
+from recall_notice.api import create_app, run_targets
 
 SNAP = Path(__file__).resolve().parents[1] / "web-data" / "snapshot.json"
 
@@ -72,6 +72,21 @@ def test_recorded_simulation_returns_stored_post_recall_runs(api):
     r = api.post("/api/simulate-post-recall", json={"ticket": "AUDIT-94", "tool": "codex"}).json()
     assert r["replayed"] is True and r["decisions"] and all(d["card"]["after_recall"] for d in r["decisions"])
     assert api.post("/api/simulate-post-recall", json={"ticket": "X-1", "tool": "codex"}).status_code == 422
+
+
+def test_run_targets_follow_the_ticket_catalog_and_only_the_latest_recall_of_a_lesson(api, snap):
+    recalls = snap["results"]["recalls"]
+    by_id = {r["recall_id"]: r for r in recalls}
+    assert run_targets(recalls, by_id[1]) == []
+    hook = run_targets(recalls, by_id[2])
+    assert [(t["ticket"], t["tool"]) for t in hook] == [("MAIL-77", "claude_code"), ("MAIL-77", "codex"),
+                                                         ("HOOK-61", "claude_code"), ("HOOK-61", "codex")]
+    fresh = [{"recall_id": 9, "lesson_key": "PAGE-9"}]
+    assert {t["ticket"] for t in run_targets(fresh, fresh[0])} == {"AUDIT-88", "AUDIT-94"}
+    assert run_targets([{"recall_id": 4, "lesson_key": "CNT-5"}], {"recall_id": 4, "lesson_key": "CNT-5"}) == []
+    for target in hook:
+        assert api.post("/api/simulate-post-recall", json=target).status_code == 200
+    assert api.get("/api/recalls/3").json()["run_targets"] == run_targets(recalls, by_id[3])
 
 
 def test_board_and_results_pages_share_one_shell_and_api_routes_still_win(api):

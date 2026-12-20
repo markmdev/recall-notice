@@ -23,30 +23,17 @@ export function hashChain(chain) {
 
 export const lessonOf = (results, key) => results.lessons.find((l) => l.lesson_key === key);
 
-export const precisionOf = (results, recallId) => results.precision.find((p) => p.recall_id === recallId);
+export const recallHeld = (r) => r.old_verdict === "approve" && r.new_verdict === "hold";
 
 export function partition(board, sweep) {
   const cards = new Map(board.cards.map((c) => [c.decision_id, c]));
   const rows = sweep.map((s) => ({ ...s, card: cards.get(s.decision_id) })).filter((r) => r.card);
-  const flipped = rows.filter((r) => r.old_verdict === "approve" && r.new_verdict === "hold");
-  const late = rows.filter((r) => r.card.after_recall);
-  const lateHolds = flipped.filter((r) => r.card.after_recall);
-  const targetRows = lateHolds.length ? lateHolds : late;
-  const targets = [];
-  for (const r of targetRows) {
-    if (!targets.some((t) => t.ticket === r.card.ticket && t.tool === r.card.tool)) targets.push({ ticket: r.card.ticket, tool: r.card.tool });
-  }
-  const isArrival = (r) => r.card.after_recall && targets.some((t) => t.ticket === r.card.ticket && t.tool === r.card.tool);
   const sortCard = byTime((r) => r.card.decided_at);
   return {
     rows,
-    held: flipped.filter((r) => !r.card.after_recall).sort(sortCard),
-    arrivals: rows.filter(isArrival).sort(sortCard),
-    spared: rows
-      .filter((r) => r.new_verdict === "approve" && !isArrival(r))
-      .sort((a, b) => a.card.ticket.localeCompare(b.card.ticket) || sortCard(a, b)),
-    heldAtApproval: rows.filter((r) => r.old_verdict === "hold" && r.new_verdict === "hold" && !isArrival(r)),
-    targets,
+    held: rows.filter(recallHeld).sort(sortCard),
+    spared: rows.filter((r) => r.new_verdict === "approve").sort((a, b) => a.card.ticket.localeCompare(b.card.ticket) || sortCard(a, b)),
+    heldAtApproval: rows.filter((r) => r.old_verdict === "hold" && r.new_verdict === "hold"),
   };
 }
 
@@ -139,19 +126,12 @@ export function recallsAround(chain, iso) {
 }
 
 export function firstHold(detail) {
-  return detail.reruns.filter((r) => r.old_verdict === "approve" && r.new_verdict === "hold").sort((a, b) => a.recall_id - b.recall_id)[0] || null;
+  return detail.reruns.filter(recallHeld).sort((a, b) => a.recall_id - b.recall_id)[0] || null;
 }
 
-export function tallyOf(part, arrived) {
-  const late = arrived || [];
-  const lateHold = late.filter((r) => r.new_verdict === "hold").length;
-  const t = {
-    hold: part.held.length + lateHold,
-    pending: arrived ? 0 : part.arrivals.length,
-    kept: part.spared.length + late.length - lateHold,
-    submit: part.heldAtApproval.length,
-  };
-  return { ...t, total: t.hold + t.pending + t.kept + t.submit };
+export function tallyOf(part) {
+  const t = { hold: part.held.length, kept: part.spared.length, submit: part.heldAtApproval.length };
+  return { ...t, total: t.hold + t.kept + t.submit };
 }
 
 export const OUTCOME = {
@@ -165,14 +145,12 @@ export function versionOfHash(chain, hash) {
   return i < 0 ? null : chain[0].version - 1 + i;
 }
 
-const LEDGER_ORDER = ["hold", "late", "pending", "pass", "na", "submit"];
+const LEDGER_ORDER = ["hold", "late", "pass", "na", "submit"];
 
-export function ledgerOf(ctx, rows, arrived) {
-  const waiting = new Set(arrived ? [] : ctx.part.arrivals.map((r) => r.decision_id));
+export function ledgerOf(ctx, rows) {
   const fixId = ctx.fix?.card.decision_id;
   const kind = (r) => {
-    if (waiting.has(r.decision_id)) return "pending";
-    if (r.old_verdict === "approve" && r.new_verdict === "hold") return r.card.after_recall ? "late" : "hold";
+    if (recallHeld(r)) return r.card.after_recall ? "late" : "hold";
     if (r.new_verdict !== "approve") return "submit";
     return r.outcome === "pass" ? "pass" : "na";
   };
@@ -180,15 +158,20 @@ export function ledgerOf(ctx, rows, arrived) {
   return LEDGER_ORDER.map((k) => ({ kind: k, rows: rows.filter((r) => kind(r) === k).sort((a, b) => (b.decision_id === fixId) - (a.decision_id === fixId) || sort(a, b)) })).filter((g) => g.rows.length);
 }
 
-export function comparisonOf(ctx, ticket) {
+export function comparisonOf(ctx, ref) {
   const { part, recall, details, fix } = ctx;
-  const failing = part.held.find((r) => r.card.ticket === ticket);
+  const own = part.held.find((r) => r.decision_id === ref);
+  const failing = own || part.held.find((r) => r.card.ticket === ref);
   if (!failing || !fix) return null;
   const detail = details.get(failing.decision_id);
+  const ticket = failing.card.ticket;
   const tickets = [...new Set([ticket, fix.card.ticket])];
   return {
+    ref,
     ticket,
     tickets,
+    exact: !!own,
+    peers: part.held.filter((r) => r.card.ticket === ticket).length,
     failing: { row: failing, card: failing.card, detail, receipt: receiptFor(detail, recall.recall_id), verification: verificationFor(detail, recall.recall_id) },
     spared: { ...fix, receipt: receiptFor(fix.detail, recall.recall_id) },
     rows: part.rows.filter((r) => tickets.includes(r.card.ticket)),
@@ -200,15 +183,16 @@ export function outcomeSplit(rows) {
   return { fail: n("fail"), pass: n("pass"), na: n("not_applicable") };
 }
 
-export function makeCtx({ results, board, sweep, details, recall }) {
+export function makeCtx({ results, board, sweep, details, recall, targets = [] }) {
   const part = partition(board, sweep);
   const fixRow = pickFix(part.rows, part.held[0]?.card.ticket, details);
   const fixDetail = fixRow ? details.get(fixRow.decision_id) : null;
   return {
     recall,
+    live: board.mode === "live",
+    targets,
     chain: recallChain(results, recall.lesson_key),
     lesson: lessonOf(results, recall.lesson_key),
-    precision: precisionOf(results, recall.recall_id),
     part,
     details,
     scan: evidenceFor(results, recall.lesson_key).scan,
@@ -297,4 +281,12 @@ export function chunkVersion(results, details, lessonKey, itemId) {
   const version = before ? before.version : chain[0] ? chain[0].version - 1 : 1;
   const current = chain.at(-1)?.version ?? version;
   return { version, current: version === current, firstSeen: seen[0] };
+}
+
+export function boardPath(recalls, { recall = null, open = null, hold = null } = {}) {
+  const q = new URLSearchParams();
+  if (recall && recall !== recalls[0]) q.set("recall", recall.lesson_key);
+  if (open) q.set("open", open);
+  const search = q.toString();
+  return `/${search ? `?${search}` : ""}${hold ? `#hold=${encodeURIComponent(hold)}` : ""}`;
 }

@@ -1,5 +1,5 @@
-import { esc, num, plural, prLink, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
-import { OUTCOME, answerNote, comparisonOf, firstHold, guardedClaim, hashChain, lessonSeen, receiptFor, recallName, recallNo, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
+import { esc, num, plural, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
+import { OUTCOME, answerNote, comparisonOf, firstHold, guardedClaim, hashChain, lessonSeen, receiptFor, recallName, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
 import { collisionLegend, collisionSVG, scanSVG } from "./viz.js";
 import { ICON } from "./board.js";
 
@@ -123,7 +123,7 @@ function chainChips(ctx, seen, corrected) {
 
 const byId = (ctx, id) => ctx.chain.find((r) => r.recall_id === id) || null;
 
-export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
+export function drawerHTML(detail, ctx) {
   const card = detail.card;
   const L = ctx.recall.lesson_key;
   const receipt = receiptFor(detail, ctx.recall.recall_id);
@@ -142,11 +142,7 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
   const firstBy = first ? byId(ctx, first.recall_id) : null;
   const shownRecall = card.after_recall && around.before ? around.before : ctx.recall;
   const conflict = receipt && receipt.old_verdict !== card.original_verdict;
-  const pr = prLink(card.pr_url);
-  const prA = pr ? `<a href="${esc(pr.href)}" target="_blank" rel="noopener">${esc(pr.label)}</a>` : "";
-  const label = pr ? `${prA} · decision <code>${esc(card.decision_id)}</code>` : `Decision <code>${esc(card.decision_id)}</code>`;
   const afterName = around.before ? recallName(around.before) : null;
-  const preview = phase === "pre" && flipped && !card.after_recall && receipt?.recall_id === ctx.recall.recall_id && receipt.old_verdict === "approve" && receipt.new_verdict === "hold";
 
   let sentence;
   if (flipped && card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>read the corrected lesson at rank ${rank}</b>, then submitted SQL that still depends on the old premise. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
@@ -223,7 +219,7 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
     const to = receipt?.new_verdict || card.verdict;
     const outcome = hold ? (atSubmit ? "Still held: it was held at submission." : "The board keeps it on hold.") : "Ended approved.";
     const swept = receipt && receipt.recall_id === ctx.recall.recall_id;
-    const endedApproved = tallyOf(ctx.part, ctx.part.arrivals).kept;
+    const endedApproved = tallyOf(ctx.part).kept;
     const why = receipt?.old_verdict === "reject" && receipt.new_verdict === "approve"
       ? ` One sweep never turns reject into approve, so the old verdict is left over from an earlier run of this sweep, before the decision was re-imported; reruns now overwrite it.${swept && !hold ? ` The board counts it among the ${num(endedApproved)} that ended approved; the recall summary’s kept (${num(ctx.recall.sweep.kept)}) counts only unchanged verdicts, so it leaves this one out.` : ""}`
       : "";
@@ -234,31 +230,23 @@ export function drawerHTML(detail, ctx, { phase = "recalled" } = {}) {
   }
 
   const ordered = card.after_recall ? [recallStep, searchStep, submitStep, measureStep, lastStep] : [searchStep, submitStep, recallStep, measureStep, lastStep];
-  const shownHold = hold && !preview;
-  const headCls = shownHold ? (atSubmit ? "hold grey" : "hold") : "ok";
+  const headCls = hold ? (atSubmit ? "hold grey" : "hold") : "ok";
   const flagText = afterName ? `Decided after ${afterName}` : "Arrived after the recall";
   const flag = card.after_recall ? `<div class="flag${hold ? "" : " g"}">${esc(flagText)}</div>` : "";
-  const earlierHold = firstBy && firstBy.recall_id !== sweptBy.recall_id ? ` · first held ${utc(first.rerun_at, { seconds: true })} by ${recallName(firstBy)}${preview ? ", usage test only" : ""}` : "";
-  const holdLine = preview ? earlierHold : earlierHold || (flipped && receipt ? ` · held ${utc(receipt.rerun_at, { seconds: true })} by ${recallName(sweptBy)}` : "");
-  const plain = `<p class="plain"><b>Plain English:</b> ${plainLine(card, detail, ctx, v, receipt, { hold, atSubmit })}</p>`;
-  const cmp = flipped && comparisonOf(ctx, card.ticket);
-  const compare = cmp ? `<a class="cmplink" href="#hold=${encodeURIComponent(card.ticket)}" data-hold="${esc(card.ticket)}">${esc(card.ticket)}: fail → lesson → fix, side by side${ICON.arrow}</a>` : "";
-  const mark = preview ? "" : outcomeMark(receipt?.outcome, atSubmit ? " · held at submission" : "");
-  const lead = preview
-    ? `<p class="onesent">As submitted, ${tool} built on <b>“${esc(ctx.lesson.premise)}”</b> and passed the approval check onto the release board.</p>
-      <p class="ahead">What happened when recalled →</p>${plain}`
-    : `${plain}<p class="onesent">${sentence}</p>${compare}`;
+  const earlierHold = firstBy && firstBy.recall_id !== sweptBy.recall_id ? ` · first held ${utc(first.rerun_at, { seconds: true })} by ${recallName(firstBy)}` : "";
+  const holdLine = earlierHold || (flipped && receipt ? ` · held ${utc(receipt.rerun_at, { seconds: true })} by ${recallName(sweptBy)}` : "");
+  const cmp = comparisonOf(ctx, card.decision_id);
+  const compare = cmp?.exact ? `<a class="cmplink" href="#hold=${encodeURIComponent(card.decision_id)}" data-hold="${esc(card.decision_id)}">Compare this hold with the tested fix${ICON.arrow}</a>` : "";
   return `<div class="dhead ${headCls}${flag ? " flagged" : ""}">${flag}<button class="close" data-close aria-label="Close trace"><svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12"/></svg></button>
-      ${preview ? `<div class="phase">Before recall ${recallNo(ctx.recall.recall_id)} · ${esc(L)} v${ctx.recall.version}</div>` : ""}
-      <div class="state">${shownHold ? "Hold" : "Approved"}</div>
+      <div class="state">${hold ? "Hold" : "Approved"}</div>
       <div class="tk">${esc(card.ticket)} · ${esc(L)}</div>
-      <div class="who"><b>${tool}</b> · decided ${utc(card.decided_at)}${holdLine}${prA ? ` · ${prA}` : ""}</div>
-      ${mark}
+      <div class="who"><b>${tool}</b> · decided ${utc(card.decided_at, { seconds: true })}${holdLine}</div>
+      ${outcomeMark(receipt?.outcome, atSubmit ? " · held at submission" : "")}
     </div>
     <div class="dscroll">
-      ${lead}
+      <p class="plain"><b>Plain English:</b> ${plainLine(card, detail, ctx, v, receipt, { hold, atSubmit })}</p><p class="onesent">${sentence}</p>${compare}
       <p class="timer">The whole decision in five steps. Times are UTC and come from stored rows; Meko searches carry no time of their own.</p>
       <ol class="steps">${ordered.map((s, i) => s.html(i + 1)).join("")}</ol>
-      <p class="srcs">${label} · runner session <code>${esc(detail.runner_session_id)}</code>${detail.meko_conversation_id ? ` · Meko conversation <code>${shortHash(detail.meko_conversation_id)}</code>` : ""} · ${plural(detail.lineage.length, "lineage row")} in AMP <code>recall.lineage</code>${v ? ` · verification #${v.verification_id} in <code>recall.verifications</code>` : ""}${receipt ? ` · receipt in <code>recall.reruns</code>` : ""}.</p>
+      <p class="srcs">Decision <code>${esc(card.decision_id)}</code> · runner session <code>${esc(detail.runner_session_id)}</code>${detail.meko_conversation_id ? ` · Meko conversation <code>${shortHash(detail.meko_conversation_id)}</code>` : ""} · ${plural(detail.lineage.length, "lineage row")} in AMP <code>recall.lineage</code>${v ? ` · verification #${v.verification_id} in <code>recall.verifications</code>` : ""}${receipt ? ` · receipt in <code>recall.reruns</code>` : ""}.</p>
     </div>`;
 }

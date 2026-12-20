@@ -22,13 +22,12 @@ for (const recall of latestRecalls(snap.results)) {
     const { sweep } = await res.json();
     const p = partition(snap.board, sweep);
     const failed = new Set(sweep.filter((s) => s.old_verdict === "approve" && s.new_verdict === "hold").map((s) => s.decision_id));
-    const shown = new Set([...p.held, ...p.arrivals.filter((a) => a.new_verdict === "hold" && a.old_verdict === "approve")].map((r) => r.decision_id));
-    assert.deepEqual(shown, failed);
+    assert.deepEqual(new Set(p.held.map((r) => r.decision_id)), failed);
     assert.ok(p.held.length > 0);
-    assert.ok(p.held.every((r) => r.outcome === "fail" && !r.card.after_recall));
+    assert.ok(p.held.every((r) => r.outcome === "fail"));
     assert.ok(p.spared.every((r) => r.new_verdict === "approve"));
-    assert.ok(p.arrivals.every((r) => r.card.after_recall));
-    const ids = [...p.held, ...p.arrivals, ...p.spared, ...p.heldAtApproval].map((r) => r.decision_id);
+    const ids = [...p.held, ...p.spared, ...p.heldAtApproval].map((r) => r.decision_id);
     assert.equal(new Set(ids).size, ids.length);
+    assert.equal(ids.length, sweep.length, "every swept decision is on the board at once");
   });
 }
