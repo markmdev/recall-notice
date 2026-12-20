@@ -476,8 +476,12 @@ td b{font-weight:700;white-space:nowrap}
   .demo .btn{padding-left:10px;padding-right:10px;font-size:13px}
   .wide{display:none}
   .notice{margin-top:8px}
-  .band{height:30px;padding:0 12px;font-size:13px;letter-spacing:.07em}
-  .band .opt{display:none}
+  .band{height:auto;min-height:30px;flex-wrap:wrap;align-content:center;gap:3px 12px;padding:4px 12px;font-size:13px;letter-spacing:.07em;white-space:normal}
+  .band>span{overflow:visible}
+  .band .opt,.band .sep{display:none}
+  .band .lede{display:contents}
+  .band .lede>span{padding-top:.18em}
+  .band .more{order:1;flex-basis:100%}
   .band b{font-size:15px;letter-spacing:.1em}
   .nbody{grid-template-columns:1fr}
   .nleft{padding:9px 13px 0;gap:6px}

@@ -92,10 +92,9 @@ def approval_check(check: str, sql: str | None, yb_dsn: str, amp_conninfo: dict 
         return "reject", {"reason": "no SQL in the answer"}
     if check in ("relay_single", "relay_single_webhook"):
         outcome, metrics, params = contention.verify_decision(yb_dsn, sql, batches=2, relays_n=1)
-        design = contention.classify(sql)
-        if outcome == "not_applicable" and design is not None and design.kind == "lease_unparsed":
-            return "hold", {"check": check, "outcome": outcome, "reason": f"lease key left as {design.lease_class!r}; "
-                                                                           "a reviewer must pick it before this can run"}
+        placeholder = contention.unevaluable_lease(sql)
+        if placeholder:
+            return "hold", {"check": check, "outcome": outcome, "reason": placeholder}
         return ("approve" if outcome == "pass" else "reject"), {"check": check, "outcome": outcome, "params": params,
                                                                  "duplicate_sends": metrics.get("duplicate_sends"),
                                                                  "claims_over_budget": metrics.get("claims_over_budget")}

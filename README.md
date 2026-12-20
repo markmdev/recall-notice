@@ -2,7 +2,8 @@
 
 **When shared agent advice turns out wrong, Recall Notice reopens every approval built on it — and catches any agent that ignores the fix.**
 
-Built 2–7 December 2026 for ContextCon; clean single-commit release branch from local development.
+Built 2–7 December 2026 for ContextCon. The recorded run is from 7 December; review fixes continued through
+20 December.
 
 Coding agents (Claude Code and Codex) share lessons through a Meko datapack. When a lesson turns out to be wrong, editing
 the memory only helps the next agent. Every decision already approved on the old lesson is still out there.
@@ -12,20 +13,22 @@ Recall Notice issues a recall, the way a manufacturer recalls a part:
 1. It corrects the memory in place.
 2. It appends the reasoning to the lesson's decision trace.
 3. It replaces the knowledge-base document.
-4. It reruns every decision that read the old lesson against a real YugabyteDB.
+4. It sweeps every decision that read the old lesson and reruns its SQL on a real YugabyteDB wherever that SQL has a
+   claim or cursor the verifier can run.
 
 Approved decisions whose rerun fails flip from approve to **hold**, each with a database receipt and a tested fix.
 Agents decided after a recall are checked too, including ones that read the corrected lesson and submitted the stale
-claim anyway. "Approved" means the lab's approval check passed a decision onto the release board; none of the recorded
+claim anyway. In the recorded run the two YugabyteDB-verified recalls swept 38 decisions: 25 got a database rerun
+(14 failed, 11 passed) and 13 had no applicable database test. All 14 failures became recall holds. "Approved" means the lab's approval check passed a decision onto the release board; none of the recorded
 decisions links to a merged pull request or a production release.
 
 ## What you see
 
 | View | What it shows |
 | --- | --- |
-| **Release board** (`/`) | Above the fold on a laptop and a phone: the recorded-run pill, the recall notice with the selected recall's own reason and premise change, the Meko memory's hash chain, the tally, and the first hold tags. Every hold the sweep recorded is on the board at first paint; nothing is queued, replayed or brought in. Each tag carries a badge saying whether the agent decided before or after the recall it sits beside, with the UTC time of that decision, and a batch-count schematic of its database failure; the two Codex runs that read the corrected HOOK-58 lesson and still submitted the stale claim are badged **After No. 001** in red. Under the tally a ledger draws one cell per swept decision and adds up to the sweep: first holds, runs held after a recall, **passed the rerun**, **no applicable test** and held at submission are separate groups, and a line links the first hold to the tested fix. One strip under the rail states the tested fix and opens the comparison. **Recall record** discloses the recall history (No. 001 before No. 002; No. 002 swept 28 and reran the 15 with an applicable database test), how the sweep adds up, the count of unverified holds (recall holds without a failing YugabyteDB rerun; 0 in both sweeps) and the lesson's memory, knowledge, trace and evidence ids. Below it are the sweep's decisions that were not newly held. The address carries the recall and any open receipt or comparison, and the board is restored from it on reload, Back and Forward. A decision link opens on the recall that swept it; unknown or malformed parameters are dropped. |
+| **Release board** (`/`) | Above the fold on a laptop and a phone: the recorded-run pill, the recall notice with the selected recall's own reason and premise change, the Meko memory's hash chain, the tally, and the first hold tags. Every hold the sweep recorded is on the board as soon as it loads; nothing is queued, replayed or brought in. Each tag carries a badge saying whether the agent decided before or after the recall it sits beside, with the UTC time of that decision, and a batch-count schematic of its database failure; the two Codex runs that read the corrected HOOK-58 lesson and still submitted the stale claim are badged **After No. 001** in red. Under the tally a ledger draws one cell per swept decision and adds up to the sweep: first holds, runs held after a recall, **passed the rerun**, **no applicable test** and held at submission are separate groups, and a line links the first hold to the tested fix. One strip under the rail states the tested fix and opens the comparison. **Recall record** discloses the recall history (No. 001 before No. 002; No. 002 swept 28 and reran the 15 with an applicable database test), how the sweep adds up, the count of unverified holds (recall holds without a failing YugabyteDB rerun; 0 in both sweeps) and the lesson's memory, knowledge, trace and evidence ids. Below it are the sweep's decisions that were not newly held. The address carries the recall and any open receipt or comparison, and the board is restored from it on reload, Back and Forward. A decision link opens on the recall that swept it; unknown or malformed parameters are dropped. |
 | **Hold comparison** (a receipt's **Compare this hold with the tested fix**, or the strip under the rail) | One shareable view of one hold. Opened from a receipt (`/#hold=<decision id>`) it compares that exact decision, with its own SQL, rerun numbers and the lesson version it read. Opened from the strip or by ticket (`/#hold=MAIL-77`) it shows the earliest hold on that ticket and labels it an example. Either way: the failing decision with its SQL and failed rerun, the lesson versions with the hash each agent read and each recall's recorded reason and premise change, and the spared agent's SQL with its passed rerun and **Copy guarded transaction**. Below, every decision on that ticket in the sweep, counted as failed the rerun, passed the rerun, or no applicable test (nothing was rerun, so not a pass). The ledger records what agents retrieved (ids, hashes, rank, score), not a lesson version's full text, so the view shows those. `/?recall=PAGE-9#hold=AUDIT-88` does the same for the second recall. |
-| **Receipt drawer** (click any tag) | The rerun outcome in the header (failed the YugabyteDB rerun, passed it, or no applicable test), a one-sentence **Plain English** summary, then the whole decision in five steps, with UTC times from stored rows (Meko searches have no stored time, so that step is marked "before the decision"). It shows what the agent read in Meko (the lesson memory's id, hash, query, rank and score, all from the same lineage row, the knowledge rerank, and that hash against the current one), the SQL it submitted with the bad lines marked, the recall revision and when the decision was first held, the YugabyteDB rerun scenario (built from the stored verification parameters) and its numbers, and the tested fix. For MAIL-77, **Copy guarded transaction** copies `examples/mail-77-outbox.sql`, the lab's relay loop written out in order: `BEGIN`, the lease as its own statement, `ROLLBACK` when it returns false, and only then the checkpoint read, the agent's claim, the checkpoint advance and `COMMIT`. The 0 of 600 beside it is the recorded lab run of that loop (verification #41); a relay that reads on after a false lease is outside what was measured. **Copy agent's raw SQL** copies the candidate exactly as submitted. |
+| **Receipt drawer** (click any tag) | The rerun outcome in the header (failed the YugabyteDB rerun, passed it, or no applicable test), a one-sentence **Plain English** summary, then the whole decision in five steps, with UTC times from stored rows (Meko searches have no stored time, so that step is marked "before the decision"). It shows what the agent read in Meko (the lesson memory's id, hash, query, rank and score, all from the same lineage row, the knowledge rerank, and that hash against the current one), the SQL it submitted with the bad lines marked, the recall revision and when the decision was first held, the YugabyteDB rerun scenario (built from the stored verification parameters) and its numbers, and the tested fix. For MAIL-77, **Copy guarded transaction** copies `examples/mail-77-outbox.sql`, the lab's relay loop written out in order: `BEGIN`, the lease as its own statement, `ROLLBACK` when it returns false, and only then the checkpoint read, the agent's claim, the checkpoint advance and `COMMIT`. The 0 of 600 beside it is the recorded lab run of that loop (verification #41); a relay that reads on after a false lease is outside what was measured. **Copy agent's raw SQL** copies the candidate as submitted; both copy buttons end the text with a single newline. |
 | **Results** (`/results`) | 3 recalls in AMP, 2 verified on YugabyteDB. Who gets held for both recalls, with fail / pass / not-applicable splits; each decision in the after-recall table links to its receipt on the release board; post-recall propagation, Meko's self-learning loop (including what each replay returned at rank 0), the Meko context parts with ledger counts, every lesson, and the limits. |
 
 Every number on screen comes from the API, which reads the AMP ledger in live mode or the recorded snapshot of that
@@ -36,10 +39,12 @@ ledger. A pill in the header says which: **Live AMP + Meko** or **Recorded AMP +
 ### Who gets held
 
 Retrieval is a weak reason to stop a release. Of the 38 decisions, JOBS-142, ACT-311 and AUD-19 were each retrieved by
-37–38; HOOK-58 by 31, FEED-33 by 14, PAGE-9 by 10, CNT-5 by 4 and SPLIT-8 by 2. Recall Notice reruns every decision
-in a recall's sweep on YugabyteDB, and an approved decision is **held when its rerun fails**, whatever the usage test
-says. The usage test (does the SQL depend on the recalled premise?) is recorded beside each rerun; in both sweeps it
-flagged exactly the decisions whose rerun failed.
+37–38; HOOK-58 by 31, FEED-33 by 14, PAGE-9 by 10, CNT-5 by 4 and SPLIT-8 by 2. Recall Notice puts every decision
+in a recall's sweep through the YugabyteDB verifier, which reruns the SQL when it has a claim or cursor to run:
+**25 of the 38 swept decisions got a rerun (14 failed, 11 passed) and 13 had no applicable database test.** An
+approved decision is **held when its rerun fails**, whatever the usage test says. The usage test (does the SQL
+depend on the recalled premise?) is recorded beside each receipt; in both sweeps it flagged exactly the decisions
+whose rerun failed.
 
 | Recall | Swept | Rerun fail / pass / not applicable | Usage test flagged | Hold-everything-that-retrieved-it precision | Usage test vs rerun (precision / recall) |
 | --- | --- | --- | --- | --- | --- |
@@ -52,9 +57,12 @@ held at submission. The PAGE-9 v2 sweep is 8 holds plus 2 fresh runs that passed
 outside the v3 sweep, which is why the lesson table counts 31.
 
 There were 38 decisions in total: 16 from the Day-2 benchmark, 8 from Day-3 propagation and 14 from the Day-4 runner,
-evenly split between Claude Code and Codex. The board has **15 holds: 14 recall flips and 1 held at submission**.
-Holding everything that retrieved HOOK-58 would also have stopped the 22 decisions in that sweep whose rerun did not
-fail: 9 passed and 13 had no applicable database test (including the one already held).
+evenly split between Claude Code and Codex. The board has **15 holds: 14 recall holds and 1 held at submission**.
+All 14 recall holds have a failing YugabyteDB rerun, so 0 recall holds are unverified. The hold at submission is
+the Claude Code run that left its lease key as a placeholder: its verification record says not applicable, which is
+not a database failure. Holding everything that retrieved HOOK-58 would also have stopped the 22 decisions in that
+sweep whose rerun did not fail: 9 passed, and 13 had no applicable database test (including the one already held),
+so those 13 are untested, not proven safe.
 
 ### The database evidence behind each lesson
 
@@ -66,6 +74,9 @@ YugabyteDB 2026.1.3.2, tenant 7, 3 batches per relay:
 | Lease 7707 + the same claim | 0 duplicates |
 | Shared lease class 7707 for email and webhook relays | webhook relay **turned away 340 times**; 96.9 rows/s |
 | Email 7707, webhook 7701 | 0 turn-aways; 191.1 rows/s |
+
+These are the lesson's own evidence runs. Each held MAIL-77 decision also has its own rerun of the SQL that agent
+submitted: five duplicated 300 of 600 sends and one early Codex decision duplicated 200.
 
 | PAGE-9 query (200k rows, tenant 7 = 60,191 rows) | Depth 2,000 | Depth 50,000 |
 | --- | --- | --- |
@@ -118,31 +129,38 @@ SQL on YugabyteDB instead of trusting retrieval scores alone.
 | Part | How Recall Notice uses it | Recorded run |
 | --- | --- | --- |
 | **Conversations** | Agent runs and recalls are saved as conversations | 13 created, 6 messages appended |
-| **Memory** | One memory per lesson. A recall updates it in place: same id, new hash, so a stale read is provable | 2 updates, 14 reads by id. HOOK-58 `101b540d → f6eec264 → f7dd5c4b`, PAGE-9 `6e95acde → a10a3da6` |
-| **Self-learning loop** | `selflearning_status`, `selflearning_query_log` and `selflearning_verify` before and after each recall. Meko's separate human Learnings review and promotion flow was not used | quality 8% → 20% |
-| **Knowledge base** | One document per lesson version. Uploads must open with a `#` heading and count only once `chunks_processed` is above zero; the superseded document is deleted | 6 uploads; 3 delete calls, 2 recorded as successful recall steps (Day 4 logged one error and a retry) |
-| **Artifacts** | The measurement behind each lesson, addressed by SHA-256 | 4 artifact uploads; 7 lessons carry an artifact hash |
-| **Decision traces** | Each lesson keeps a trace conversation; every recall appends its reasoning | HOOK-58 v3 appended trace message `5f2d7c05` |
-| **AMP Postgres** | The `recall` schema (`sql/schema.sql`) is the ledger everything else is read from | 852 lineage rows, 57 verifications, 54 reruns, 76 Meko calls |
+| **Memory** | One memory per lesson. A recall updates it in place: same id, new hash, so a stale read is provable | All 9 lessons have a memory. 2 updates, 14 reads by id. HOOK-58 `101b540d → f6eec264 → f7dd5c4b`, PAGE-9 `6e95acde → a10a3da6` |
+| **Self-learning loop** | `selflearning_status` for the window share, `selflearning_query_log` to pick a logged query, and `selflearning_verify` to replay it after a recall. Meko's separate human Learnings review and promotion flow was not used | 2 status checks (one before recalls No. 002 and No. 003, one after both), 2 query-log reads, 2 replays (one after each of those recalls); quality 8% → 20% |
+| **Knowledge base** | One document per version of a lesson that has one. Uploads must open with a `#` heading and count only once `chunks_processed` is above zero; a recall then deletes the superseded document | 6 of the 9 lessons have a document, one chunk each. 6 uploads; 3 delete calls, 2 recorded as successful recall steps (Day 4 logged one error and a retry) |
+| **Artifacts** | The measurement behind a lesson, addressed by SHA-256 | 7 of the 9 lessons carry an artifact hash; 4 artifact uploads |
+| **Decision traces** | A lesson's trace conversation; a recall appends its reasoning to it, and skips the step for a lesson without one | 5 of the 9 lessons have a trace conversation. HOOK-58 v3 appended trace message `5f2d7c05` |
+| **AMP Postgres** | The `recall` schema (`sql/schema.sql`) is the ledger everything else is read from | 852 lineage rows, 57 verifications, 54 reruns, 76 Meko calls; 3 recalls |
+
+Coverage differs by lesson. Of the 9 lessons, 9 have a memory, 6 have a one-chunk knowledge document, 7 carry an
+artifact hash and 5 have a trace conversation; HOOK-58, PAGE-9, FEED-33, CNT-5 and SPLIT-8 have all four. AMP holds 3
+recalls: 2 verified on YugabyteDB (HOOK-58 v3 and PAGE-9 v2) and 1 earlier recall, HOOK-58 v2, that held on the
+usage test alone and is kept as history.
 
 Lineage is keyed on the runner's own session id, never on Meko's conversation id, because Codex agents sometimes borrow
 a conversation.
 
 ### A recall, step by step
 
-Each step checks its own result before the next one starts:
+The memory update and the knowledge-base upload must each prove their result before the next step starts:
 
 1. `memory_update`: the memory id must stay the same and its hash must change.
-2. `conversation_add_message`: the recall is appended to the lesson's decision trace.
-3. Knowledge-base upload: the document must start with a `#` heading, and a local backup is written first. WAF blocks are retried, and the upload counts only once `chunks_processed > 0`. The lesson's previous document (its `kb_document_id` in the ledger) is deleted.
-4. The recall is recorded in AMP and the sweep starts. It covers every decision whose lineage retrieved the lesson, including memories that only name it in their text. Each one gets the usage test and the database verifier; an approved decision is held when the verifier fails. SQL with no claim or cursor for the verifier to run is recorded as not applicable:
+2. `conversation_add_message`: the recall is appended to the lesson's decision trace. A lesson with no trace conversation skips this step, and the skip is recorded.
+3. Knowledge-base upload: the document must start with a `#` heading, and a local backup is written first. WAF blocks are retried, and the upload counts only once `chunks_processed > 0`. The lesson's previous document (its `kb_document_id` in the ledger) is then deleted; a failed delete is recorded as a failed step and does not stop the recall.
+4. The recall is recorded in AMP and the sweep starts. It covers every decision whose lineage had retrieved the lesson when the sweep ran, including memories that only name it in their text. Each one gets the usage test and the database verifier; an approved decision is held when the verifier fails. SQL with no claim or cursor for the verifier to run is recorded as not applicable:
    - `relay_contention`: two relays drain the same tenant on YugabyteDB, measuring duplicate sends, lost rows, claim waits and cross-relay lease turn-aways.
    - `cursor_depth`: `EXPLAIN (ANALYZE, DIST)` at page depths 2,000 and 50,000.
 
 ### Metered Meko budget
 
-Metered calls (`context_search` and `selflearning_verify`) have a hard cap enforced in code: the client refuses a call
-before it reaches the network when the cap is reached. The recorded Day-4 run used 20 of 50.
+Metered calls (`context_search` and `selflearning_verify`) have a hard cap enforced in code: Recall Notice's own Meko
+client refuses a call before it reaches the network when the cap is reached. Agent runs talk to Meko directly, so the
+runner checks there is room for a run's search allowance before it launches each agent, tells the agent that
+allowance, and counts the searches it made afterwards. The recorded Day-4 run used 20 of 50.
 
 ## Limits
 
@@ -217,15 +235,16 @@ uv run recall-notice seed PAGE-9                  # baseline lesson: memory, KB 
 uv run recall-notice run AUDIT-88 codex --n 2     # headless agent runs into ./runs, lineage captured
 uv run recall-notice selflearning status --phase baseline   # quality and high-band share before the recall
 uv run recall-notice selflearning log                       # query log; note the log id of the query to replay
-uv run recall-notice recall "PAGE-9@2" --sweep    # issue the recall and rerun affected decisions
-uv run recall-notice selflearning status --phase after --recall-id 3
-uv run recall-notice selflearning verify --log-id LOG_ID --recall-id 3   # replay that query; prints score, band and top results
+uv run recall-notice recall "PAGE-9@2" --sweep    # issue the recall and rerun affected decisions; prints its recall_id
+uv run recall-notice selflearning status --phase after --recall-id 1
+uv run recall-notice selflearning verify --log-id LOG_ID --recall-id 1   # replay that query; prints score, band and top results
 uv run recall-notice budget                       # metered calls against the cap
 uv run recall-notice export --out web-data/snapshot.json
 uv run recall-notice serve                        # live API and UI on 127.0.0.1:8787
 ```
 
-`seed` stores the KB document id of the lesson it writes. The recall deletes that document after its replacement is
+`--recall-id` is the `recall_id` that `recall` printed. It is 1 on a fresh ledger, where this is the first recall;
+pass the printed id if your ledger already holds recalls. `seed` stores the KB document id of the lesson it writes. The recall deletes that document after its replacement is
 indexed, so no document id has to be supplied by hand. `run` writes transcripts under `./runs` unless you pass
 `--run-root`.
 
@@ -244,17 +263,24 @@ was showing and offers **Reload the board**, which repeats the reads without sta
 
 ## Check your own SQL
 
-`check-sql` runs a recalled lesson's usage test on a SQL file. With `--verify` it also reruns the SQL on the YugabyteDB
-lab (`YB_DSN`). It prints a JSON verdict and exits 1 when the SQL depends on the recalled premise or fails the rerun.
+`check-sql` runs a recalled lesson's usage test on a SQL file, or on standard input when no file is given. With
+`--verify` it also reruns the SQL on the YugabyteDB lab (`YB_DSN`). It prints a JSON verdict and exits 1 when the SQL
+depends on the recalled premise, fails the rerun, or takes a lease whose key the lab cannot evaluate, such as a
+placeholder left for a reviewer to fill in. That last case is the one the release board holds at submission; the
+check and the board's approval check share one rule for it, and the verdict names the key in `held_at_submission`.
+SQL with no claim or cursor for the lesson's verifier is not applicable and exits 0.
 
 ```sh
 uv run recall-notice check-sql HOOK-58 examples/mail-77-outbox.sql            # usage test only, no database
 uv run recall-notice check-sql HOOK-58 examples/mail-77-outbox.sql --verify   # plus the YugabyteDB rerun
 ```
 
+Leave the file out to pipe SQL in: `uv run recall-notice check-sql HOOK-58 < examples/mail-77-outbox.sql`.
+
 `examples/mail-77-outbox.sql` is the guarded transaction the MAIL-77 drawer copies. `--verify` takes its claim and
 lease class and reruns them in the lab's own two-relay loop, the run recorded as verification #41: 600 sends,
-0 duplicates, 0 lost. As a pull-request check:
+0 duplicates, 0 lost. As a pull-request check, here pointed at that example; give it the path of the SQL your pull
+request changes:
 
 ```yaml
 name: recall-check
@@ -266,7 +292,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --frozen
-      - run: uv run recall-notice check-sql HOOK-58 sql/outbox_claim.sql
+      - run: uv run recall-notice check-sql HOOK-58 examples/mail-77-outbox.sql
 ```
 
 ## API
@@ -281,8 +307,9 @@ jobs:
 | `POST /api/recalls` `{"recall": "PAGE-9@2"}` | Issues the recall (live) or replays it (recorded or already done) |
 | `POST /api/simulate-post-recall` `{"ticket", "tool"}` | Runs a fresh agent after the recall (live) or returns the recorded ones, with `swept` and, when no sweep applied, a `reason`. 502 if the agent process exits non-zero |
 
-Every JSON body under `/api/` carries `mode`. The Worker also sends `x-recall-notice-mode: recorded` on its JSON
-responses; static files carry no mode. POST bodies must be JSON objects, or both servers answer 422.
+Every successful JSON body under `/api/` carries `mode`. Error bodies may not: a 404 for an unknown decision or
+recall and a 422 for a bad POST body carry only `detail`. The Worker also sends the `X-Recall-Notice-Mode: recorded`
+header on every JSON response it builds, errors included; static files carry no mode. POST bodies must be JSON objects, or both servers answer 422.
 `tests/api_contract.json` is the shared contract; the Worker and FastAPI suites both run it.
 
 ## Tests

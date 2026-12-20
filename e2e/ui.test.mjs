@@ -619,6 +619,34 @@ describe("tag faces and receipt scrollers", () => {
     });
   }
 
+  for (const width of [320, 390]) {
+    test(`the red header strip shows all of its text at ${width} px, on Results and on the board`, async () => {
+      const strips = {
+        "/results": /^recall report (· )?3 recalls in AMP · 2 verified on YugabyteDB as of 7 Dec 2026 · \d\d:\d\d UTC$/i,
+        "/": /^recall notice No\. 002 7 Dec 2026 · 13:00 UTC$/i,
+      };
+      for (const [path, text] of Object.entries(strips)) {
+        const { page, context, problems } = await open("phone 390×844", path, { viewport: { width, height: 844 } });
+        const strip = await page.locator("main:not([hidden]) .band").evaluate((band) => {
+          const box = band.getBoundingClientRect();
+          let outside = 0;
+          const walker = document.createTreeWalker(band, NodeFilter.SHOW_TEXT);
+          for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            for (const r of range.getClientRects()) outside = Math.max(outside, box.left - r.left, r.right - box.right, box.top - r.top, r.bottom - box.bottom);
+          }
+          const cut = [band, ...band.querySelectorAll("*")].map((el) => el.scrollWidth - el.clientWidth);
+          return { text: band.innerText.replace(/\s+/g, " ").trim(), cut: Math.max(band.scrollHeight - band.clientHeight, ...cut), outside: Math.round(outside * 10) / 10 };
+        });
+        assert.match(strip.text, text);
+        assert.equal(strip.cut, 0, `${path} at ${width} px: the strip hides ${strip.cut} px of its own content`);
+        assert.ok(strip.outside <= 0.5, `${path} at ${width} px: text spills ${strip.outside} px outside the strip`);
+        await settle(page, problems, context);
+      }
+    });
+  }
+
   test("no receipt scrolls sideways inside its own scroller at 390×844", async () => {
     const wide = [];
     for (const key of ["HOOK-58", "PAGE-9"]) {

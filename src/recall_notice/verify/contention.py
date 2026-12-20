@@ -52,6 +52,13 @@ def classify(sql: str) -> RelayDesign | None:
     return RelayDesign("skip_locked" if "SKIP LOCKED" in normalize_sql(claim) else "plain", claim, None, table)
 
 
+def unevaluable_lease(sql: str) -> str | None:
+    design = classify(sql)
+    if design is None or design.kind != "lease_unparsed":
+        return None
+    return f"lease key left as {design.lease_class!r}; a reviewer must pick it before this can run"
+
+
 @dataclass
 class RelaySpec:
     name: str
