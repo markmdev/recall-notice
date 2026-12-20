@@ -293,7 +293,7 @@ export function renderResults({ results, board, details, recalls, sweeps }) {
   const falseHolds = flips.filter((s) => s.outcome !== "fail").length;
   const verified = recalls.filter((r) => r.sweep.verified_on_database).length;
   return `<div class="rep">
-    <div class="band"><span>Recall report · ${plural(results.recalls.length, "recall")} in AMP · ${num(verified)} verified on YugabyteDB</span><span>as of ${utc(results.as_of, { year: true })}</span></div>
+    <div class="band"><span class="lede"><span>Recall report</span><span class="more"><span class="sep"> · </span>${plural(results.recalls.length, "recall")} in AMP · ${num(verified)} verified on YugabyteDB</span></span><span>as of ${utc(results.as_of, { year: true })}</span></div>
     <header><h1>The receipts behind every tag.</h1>
       <p class="sub">${plural(verified, "recall")} verified on YugabyteDB, ${num(rows.length)} decisions swept, ${num(flips.length)} recall holds (${num(board.counts.hold)} holds on the board, counting ${num(board.counts.hold - board.counts.flipped)} held at submission), ${num(falseHolds)} recall holds without a failing rerun. Every figure below is a stored row in the AMP ledger or a Meko response, or is computed from them.</p></header>
     ${precisionSection(results, recalls, sweeps)}

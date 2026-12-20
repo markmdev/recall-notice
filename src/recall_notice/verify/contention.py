@@ -21,6 +21,7 @@ class RelayDesign:
     claim_sql: str
     lease_class: str | None = None
     table: str = "email_outbox"
+    lease_sql: str | None = None
 
     @property
     def skip_locked(self) -> bool:
@@ -47,9 +48,19 @@ def classify(sql: str) -> RelayDesign | None:
         m = re.search(r"pg_(?:try_)?advisory(?:_xact)?_lock\s*\(\s*(.+?)\s*,\s*\$1(?:::\w+)?\s*\)", lease, re.I)
         expr = m.group(1).strip() if m else None
         if expr is None or not SAFE_CLASS_EXPR.match(expr):
-            return RelayDesign("lease_unparsed", claim, expr, table)
-        return RelayDesign("lease", claim, expr, table)
+            return RelayDesign("lease_unparsed", claim, expr, table, lease)
+        return RelayDesign("lease", claim, expr, table, lease)
     return RelayDesign("skip_locked" if "SKIP LOCKED" in normalize_sql(claim) else "plain", claim, None, table)
+
+
+def unevaluable_lease(sql: str) -> str | None:
+    design = classify(sql)
+    if design is None or design.kind != "lease_unparsed":
+        return None
+    if design.lease_class is None:
+        return (f"unsupported lease expression {design.lease_sql!r}: the lab runs a lease class with $1 as the tenant key; "
+                "a reviewer must rewrite it before this can run")
+    return f"lease key left as {design.lease_class!r}; a reviewer must pick it before this can run"
 
 
 @dataclass
@@ -206,7 +217,7 @@ def verify_decision(dsn: str, sql: str, tenant: int = 7, batches: int = 3, send_
     if design is None:
         return "not_applicable", {"reason": "submitted SQL takes no row locks on a relay outbox: competing relays cannot double-claim it"}, {}
     if design.kind == "lease_unparsed":
-        return "not_applicable", {"reason": f"lease class expression {design.lease_class!r} is not one the lab can evaluate"}, {}
+        return "not_applicable", {"reason": f"lease class expression {design.lease_class or design.lease_sql!r} is not one the lab can evaluate"}, {}
     relays = [RelaySpec(f"relay-{k + 1}", design.table, design, [tenant], batches, send_s, 0.05 * k) for k in range(relays_n)]
     metrics = run(dsn, relays)
     params = {"relays": relays_n, "table": design.table, "tenant": tenant, "batches_per_relay": batches, "send_s": send_s,
