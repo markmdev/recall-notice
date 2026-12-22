@@ -1,10 +1,6 @@
-import { esc, num, plural, score3, shortHash, toolName, utc, utcClock, utcDay } from "./fmt.js";
-import { OUTCOME, answerNote, comparisonOf, firstHold, guardedClaim, hashChain, lessonSeen, receiptFor, recallName, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
-import { collisionLegend, collisionSVG, scanSVG } from "./viz.js";
-import { ICON } from "./board.js";
-
-const when = (iso) => (iso ? `<time datetime="${esc(iso)}"><b>${utcDay(iso)}</b>${utcClock(iso, true)} UTC</time>` : `<time><b>Before</b>the decision</time>`);
-const step = (iso, cls, h, body) => ({ iso, html: (k) => `<li>${when(iso)}<span class="num ${cls}">${k}</span><h3>${h}</h3>${body}</li>` });
+import { COMPARE_LABEL, esc, num, parseTime, plural, score3, shortHash, toolName, utc } from "./fmt.js";
+import { OUTCOME, answerNote, comparisonOf, guardedClaim, hashChain, lessonSeen, receiptFor, recallName, recallsAround, relayCollision, scanDepth, tallyOf, verificationFor } from "./model.js";
+import { GLYPH, collisionBars, scanBars } from "./viz.js";
 
 export function markSql(sql, { bad = [], baseline = null } = {}) {
   const base = new Set((baseline || "").split("\n").map((l) => l.trim()).filter(Boolean));
@@ -28,38 +24,45 @@ export function badPatterns(sql) {
   return out;
 }
 
-const cell = (b, label) => `<div><b>${b}</b><span>${label}</span></div>`;
+export const fixCopy = (guarded) => (guarded ? { label: "Copy guarded transaction", done: "Guarded transaction copied." } : { label: "Copy tested fix", done: "Tested fix copied." });
 
-function measured(v, { big = true } = {}) {
+export async function copyText(text, toast) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (err) {
+    toast(`Copy failed: ${err.message}`);
+    return false;
+  }
+}
+
+const OUTCOME_GLYPH = { fail: GLYPH.cross, pass: GLYPH.check, not_applicable: GLYPH.dash };
+
+export const outcomeMark = (outcome, extra = "") => (OUTCOME[outcome] ? `<span class="outcome ${outcome}">${OUTCOME_GLYPH[outcome]}${OUTCOME[outcome]}${extra}</span>` : "");
+
+const cell = (b, label) => `<div><b>${b}</b><span>${label}</span></div>`;
+const hero = (b, label) => `<p class="hero"><b>${b}</b> ${label}</p>`;
+
+function measured(v) {
   const c = relayCollision(v);
   if (c) {
-    const fail = c.dup > 0;
     const wall = c.wallS != null ? cell(`${c.wallS.toFixed(2)} s`, "wall time for the run") : "";
     const rate = c.rate != null ? cell(`${c.rate} / s`, "distinct rows sent") : "";
-    const nums = fail
-      ? [cell(num(c.dup), `of ${num(c.sent)} sends were duplicates`), cell(`${(c.maxClaimMs / 1000).toFixed(2)} s`, `longest claim wait (budget ${num(c.budgetMs)} ms)`), wall, rate, cell(num(c.lost), "rows lost behind the checkpoint"), cell(num(c.relays.reduce((s, r) => s + r.overBudget, 0)), "claims over budget")]
-      : [cell(num(c.distinct), "distinct sends, 0 duplicates"), wall, rate, cell(num(c.turnedAway), "lease-busy skips"), cell(`${c.maxClaimMs.toFixed(1)} ms`, `longest claim (budget ${num(c.budgetMs)} ms)`), cell(num(c.lost), "rows lost behind the checkpoint")];
-    return {
-      kind: "relay",
-      trace: `<div class="trace">${collisionSVG(c, { big })}<div class="cap">${collisionLegend(c)}</div></div>`,
-      nums: `<div class="nums ${fail ? "y" : "g"}">${nums.join("")}</div>`,
-    };
+    const lost = cell(num(c.lost), "rows lost behind the checkpoint");
+    const bars = collisionBars(c);
+    if (c.dup > 0) {
+      return { kind: "relay", collision: c, bars, hero: hero(num(c.dup), `of ${num(c.sent)} sends were duplicates`), nums: [cell(`${(c.maxClaimMs / 1000).toFixed(2)} s`, `longest claim wait (budget ${num(c.budgetMs)} ms)`), wall, rate, lost, cell(num(c.relays.reduce((s, r) => s + r.overBudget, 0)), "claims over budget")] };
+    }
+    return { kind: "relay", collision: c, bars, hero: hero(num(c.distinct), "distinct sends, 0 duplicates"), nums: [wall, rate, cell(num(c.turnedAway), "lease-busy skips"), cell(`${c.maxClaimMs.toFixed(1)} ms`, `longest claim (budget ${num(c.budgetMs)} ms)`), lost] };
   }
   const s = scanDepth(v);
   if (s) {
-    const fail = !s.pass;
-    return {
-      kind: "cursor",
-      trace: `<div class="trace">${scanSVG(s, { big })}<div class="bars"><span style="color:var(--red-deep)">${fail ? "submitted" : "this SQL"}: ${num(s.candidate.rows)} rows in ${plural(s.candidate.requests, "read request")} · ${s.candidate.ms} ms</span><span style="color:var(--ok-strong)">bounded seek: ${num(s.reference.rows)} rows in ${plural(s.reference.requests, "read request")} · ${s.reference.ms} ms</span></div></div>`,
-      nums: `<div class="nums ${fail ? "y" : "g"}">${cell(num(s.candidate.rows), `rows scanned for a ${num(s.page)}-row page`)}${cell(num(s.candidate.requests), `read requests at depth ${num(s.depth)}`)}${cell(`${s.candidate.ms} ms`, "execution, EXPLAIN (ANALYZE, DIST)")}</div>`,
-    };
+    return { kind: "cursor", collision: null, bars: scanBars(s), hero: hero(num(s.candidate.rows), `rows scanned for a ${num(s.page)}-row page`), nums: [cell(num(s.candidate.requests), `read requests at depth ${num(s.depth)}`), cell(`${s.candidate.ms} ms`, "execution, EXPLAIN (ANALYZE, DIST)")] };
   }
-  return { kind: null, trace: "", nums: "" };
+  return { kind: null, collision: null, bars: "", hero: "", nums: [] };
 }
 
-const OUTCOME_ICON = { fail: ICON.cross, pass: ICON.check, not_applicable: ICON.dash };
-
-export const outcomeMark = (outcome, extra = "") => (OUTCOME[outcome] ? `<span class="outcome ${outcome}">${OUTCOME_ICON[outcome]}${OUTCOME[outcome]}${extra}</span>` : "");
+const measuredHTML = (m) => `${m.hero}${m.bars}<div class="nums">${m.nums.join("")}</div>`;
 
 const LEGACY_USAGE = { "submitted SQL does not use the lesson's advice": "submitted SQL does not depend on the recalled premise" };
 const usageText = (r) => LEGACY_USAGE[r.usage_reason] || r.usage_reason;
@@ -110,21 +113,37 @@ const HARNESS = {
   cursor: () => `The lab ran this SQL’s audit query under <code>EXPLAIN (ANALYZE, DIST)</code> at page depths 2,000 and 50,000.`,
 };
 
+const labRun = (v, kind) => `${HARNESS[kind](v)} Engine <code>${esc(v.engine)}</code> ${esc((v.engine_version || "").replace(/^PostgreSQL [^-]+-YB-/, ""))}: ${labSetup(v, kind)}.`;
+
+function relayTable(c) {
+  const rows = c.relays
+    .map((r) => `<tr><th scope="row">${esc(r.name.replace(/^relay-/, "relay "))}</th><td>${num(r.batches)}</td><td>${num(r.rows)}</td><td>${Number(r.claimMs).toFixed(1)} ms</td><td>${num(r.turnedAway)}</td><td>${num(r.overBudget)}</td></tr>`)
+    .join("");
+  return `<table class="relays"><thead><tr><th scope="col">Relay</th><th scope="col">Batches</th><th scope="col">Rows</th><th scope="col">Longest claim</th><th scope="col">Lease-busy skips</th><th scope="col">Over budget</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
 function chainChips(ctx, seen, corrected) {
   const hashes = hashChain(ctx.chain);
   const current = hashes.at(-1);
   return hashes
     .map((h) => {
       const isSeen = h === seen;
-      const cls = h === current ? "y" : isSeen && !corrected ? "s" : "";
-      return `<span class="chip ${cls}">${shortHash(h)}</span>${isSeen ? " <small>seen</small>" : ""}${h === current ? " <small>current</small>" : ""}`;
+      return `<span class="chip${isSeen && !corrected && h !== current ? " s" : ""}">${shortHash(h)}</span>${isSeen ? " <small>seen</small>" : ""}${h === current ? " <small>current</small>" : ""}`;
     })
     .join(" → ");
 }
 
+export const amendment = (r) => r.reason.replace(/^v\d+ amendment:\s*/i, "");
+
 const byId = (ctx, id) => ctx.chain.find((r) => r.recall_id === id) || null;
 
-const HEAD = { approve: { state: "Approved", cls: "ok", num: "g" }, hold: { state: "Hold", cls: "hold", num: "y" }, reject: { state: "Rejected", cls: "rej", num: "" } };
+function stateOf(card, receipt) {
+  if (card.verdict === "reject") return { word: "Rejected", cls: "rej" };
+  if (card.verdict === "hold") return { word: card.flipped_by_recall_id == null ? "Held at submission" : "Hold", cls: "hold" };
+  if (receipt?.outcome === "pass") return { word: "Passed", cls: "ok" };
+  if (receipt?.outcome === "not_applicable") return { word: "No applicable test", cls: "na" };
+  return { word: "Approved", cls: "na" };
+}
 
 function sawLesson(read, L) {
   if (read.memory) return read.corrected ? `read the corrected lesson at rank ${read.memory.rank}` : `read ${esc(L)} at rank ${read.memory.rank}`;
@@ -132,136 +151,200 @@ function sawLesson(read, L) {
   return `matched ${esc(L)} with no memory row or knowledge chunk in its lineage`;
 }
 
+const more = (title, body) => `<details class="more"><summary>${GLYPH.chevron}<span>${title}</span></summary><div class="morebody">${body}</div></details>`;
+
+function verdictSection({ receipt, v, m, sweptBy, atSubmit, rejected }) {
+  const mark = outcomeMark(receipt?.outcome, atSubmit ? " · held at submission" : rejected ? " · rejected at submission" : "");
+  const body = m.kind
+    ? `${measuredHTML(m)}<p class="stamp">YugabyteDB · ${utc(v.ran_at, { seconds: true })} · verification #${v.verification_id} · rerun by ${recallName(sweptBy)}</p>`
+    : `<dl class="kv">
+        <dt>Built on the recalled premise</dt><dd>${receipt?.relied ? "yes" : "no"}</dd>
+        <dt>Usage test</dt><dd>${esc(receipt ? usageText(receipt) : "No usage recorded.")}</dd>
+        <dt>Rerun</dt><dd>${receipt?.outcome === "not_applicable" ? "no applicable test, nothing was rerun: " : ""}${esc(receipt?.summary || "—")}</dd>
+      </dl>`;
+  return `<section class="sec verdict"><div class="sech"><h3>Database test</h3>${mark}</div>${body}</section>`;
+}
+
+function sqlSection({ card, detail, hold, tool }) {
+  const note = answerNote(detail);
+  if (!detail.candidate_sql && !note) return "";
+  const copy = card.verdict === "approve" && detail.candidate_sql ? `<button class="btn" data-copy="self">${GLYPH.copy}<span>Copy SQL</span></button>` : "";
+  return `<section class="sec sql"><div class="sech"><h3>What it submitted</h3>${copy}</div>
+      ${detail.candidate_sql ? `<pre>${markSql(detail.candidate_sql, { bad: hold ? badPatterns(detail.candidate_sql) : [] })}</pre>` : ""}
+      ${note ? `<blockquote>${tool}: “${esc(note)}”</blockquote>` : ""}
+    </section>`;
+}
+
+function fixSection({ card, detail, receipt, ctx, fix, fm, guarded }) {
+  const cmp = comparisonOf(ctx, card.decision_id);
+  const compare = cmp?.exact ? `<a class="cmplink" href="#hold=${encodeURIComponent(card.decision_id)}" data-hold="${esc(card.decision_id)}">${COMPARE_LABEL}${GLYPH.arrow}</a>` : "";
+  return `<section class="sec fix"><div class="sech"><h3>The tested fix</h3></div>
+      <p class="lead">${toolName(fix.card.tool)} wrote this after the recall, on ${esc(fix.card.ticket)} (${utc(fix.card.decided_at)}). ${receipt?.outcome === "fail" ? "The same rerun passed it." : "Its YugabyteDB rerun passed."}</p>
+      <pre${guarded ? ' class="guarded"' : ""}>${markSql(guarded || fix.detail.candidate_sql, { baseline: detail.candidate_sql || "" })}</pre>
+      <div class="acts"><button class="btn go" data-copy="fix">${GLYPH.copy}<span>${fixCopy(guarded).label}</span></button>${compare}</div>
+      ${guarded ? `<p class="fine">The lease is its own statement, before anything is read. If it returns <code>false</code>, <code>ROLLBACK</code> and move to the next tenant: never read the checkpoint without it, never wait. On <code>true</code>, bind the checkpoint row as <code>$2, $3</code> and, after sending, the last sent <code>(enqueued_at, msg_id)</code> as <code>$4, $5</code>. <code>COMMIT</code> releases the lease.</p>` : ""}
+      ${measuredHTML(fm)}
+      <p class="stamp">YugabyteDB · ${utc(fix.verification.ran_at, { seconds: true })} · verification #${fix.verification.verification_id}</p>
+    </section>`;
+}
+
+function mekoSection({ card, detail, ctx, read, tool, L }) {
+  const source = read.memory || read.kb;
+  const seen = read.hash;
+  const current = ctx.lesson.memory_hash;
+  return more("What the agent read in Meko", `
+      <p>Before writing SQL, ${tool}${card.model ? ` (<code>${esc(card.model)}</code>)` : ""} ran ${plural(detail.search_count || read.searches, "context_search", "context_searches")} on the team datapack as <code>${esc(card.agent_id)}</code> and ${sawLesson(read, L)}.</p>
+      <dl class="kv">
+        ${source ? `<dt>Query</dt><dd class="q">“${esc(source.query)}”</dd>` : ""}
+        <dt>Memory</dt><dd>${read.memory ? `<span class="chip">${shortHash(read.memory.item_id)}</span> ${esc(L)} at <b>rank ${read.memory.rank}</b>, score ${score3(read.memory.score)}` : `no memory row for ${esc(L)} in this decision’s lineage, so no version or rank is recorded`}</dd>
+        ${read.kb ? `<dt>Knowledge</dt><dd>chunk <span class="chip">${shortHash(read.kb.item_id)}</span> rank ${read.kb.rank}, rerank <b>${score3(read.kb.score)}</b></dd>` : ""}
+        ${read.memory ? `<dt>Hash seen</dt><dd><span class="chip${seen === current || read.corrected ? "" : " s"}">${shortHash(seen)}</span> ${seen === current ? "the current version" : `${read.corrected ? "corrected, since amended; " : "stale; "}current is <span class="chip">${shortHash(current)}</span>`}</dd>` : ""}
+        <dt>Lesson by</dt><dd><code>${esc(ctx.lesson.author_agent)}</code>, approved by ${esc(ctx.lesson.approved_by || "—")}</dd>
+        ${ctx.lesson.artifact_sha256 ? `<dt>Evidence</dt><dd>artifact sha-256 <span class="chip">${shortHash(ctx.lesson.artifact_sha256)}</span></dd>` : ""}
+      </dl>`);
+}
+
+function sweepEntry(r, by, { card, ctx, hold, atSubmit, rejected }) {
+  const did = r.verification_id == null ? "swept it on the usage test alone" : r.outcome === "not_applicable" ? "swept it; no applicable test, so nothing was rerun" : `reran it on YugabyteDB: ${esc(r.summary)}`;
+  const receipt = `<b>${recallName(by)}</b> ${did}. <b>Stored receipt: ${esc(r.old_verdict)} → ${esc(r.new_verdict)}.</b>`;
+  if (r.recall_id !== ctx.recall.recall_id) return receipt;
+  const outcome = rejected ? "Rejected at submission, and the sweep left it that way." : hold ? (atSubmit ? "Still held: it was held at submission." : "The board keeps it on hold.") : "Ended approved.";
+  if (r.old_verdict === card.original_verdict) return `${receipt} ${outcome}`;
+  const why = r.old_verdict === "reject" && r.new_verdict === "approve"
+    ? ` One sweep never turns reject into approve, so the old verdict is left over from an earlier run of this sweep, before the decision was re-imported; reruns now overwrite it.${hold ? "" : ` The board counts it among the ${num(tallyOf(ctx.part).kept)} that ended approved; the recall summary’s kept (${num(ctx.recall.sweep.kept)}) counts only unchanged verdicts, so it leaves this one out.`}`
+    : "";
+  return `${receipt} ${outcome}<span class="conflict"><b>Source conflict.</b> This receipt’s old verdict (<b>${esc(r.old_verdict)}</b>) differs from the decision row’s original verdict (<b>${esc(card.original_verdict)}</b>). Both are shown as stored.${why}</span>`;
+}
+
+function recallEntry(r) {
+  const knowledge = r.kb_document_id ? ` · knowledge doc <span class="chip">${shortHash(r.kb_document_id)}</span> ${plural(r.kb_chunks ?? 0, "chunk")}${r.superseded_kb_document_id ? `, replaced <span class="chip s">${shortHash(r.superseded_kb_document_id)}</span>` : ""}` : "";
+  const trace = r.trace_message_id ? ` · trace message <span class="chip">${shortHash(r.trace_message_id)}</span>` : "";
+  return `<b>${recallName(r)}</b> ${esc(r.recalled_by || "The maintainer")}: ${esc(amendment(r))}.<small>memory <span class="chip">${shortHash(r.memory_hash_before)}</span> → <span class="chip">${shortHash(r.memory_hash_after)}</span>${knowledge}${trace}</small>`;
+}
+
+function historySection(f) {
+  const { card, detail, ctx, read } = f;
+  const { before, after } = recallsAround(ctx.chain, card.decided_at);
+  const when = before ? `after ${recallName(before)}${after ? ` and before ${recallName(after)}` : ""}` : after ? `before ${recallName(after)}` : "before any recall";
+  const sweeps = detail.reruns.map((r) => ({ r, by: byId(ctx, r.recall_id) })).filter((x) => x.by);
+  const entries = [
+    { at: card.decided_at, cls: "", html: `<b>Decided ${when}.</b> ${card.original_verdict === "approve" ? "The approval check passed it onto the release board." : `First verdict: ${esc(card.original_verdict)}.`}` },
+    ...ctx.chain.map((r) => ({ at: r.recalled_at, cls: "r", html: recallEntry(r) })),
+    ...sweeps.map(({ r, by }) => ({ at: r.rerun_at, cls: r.new_verdict === "hold" ? "y" : r.new_verdict === "approve" ? "g" : "", html: sweepEntry(r, by, f) })),
+  ];
+  const order = (x) => parseTime(x.at)?.getTime() ?? Infinity;
+  const rows = entries
+    .map((x, i) => ({ ...x, i }))
+    .sort((a, b) => order(a) - order(b) || a.i - b.i)
+    .map((x) => `<li class="${x.cls}"><time datetime="${esc(x.at)}">${utc(x.at, { seconds: true })}</time><p>${x.html}</p></li>`)
+    .join("");
+  return more("Recall history", `
+      <p>Meko memory <span class="chip">${shortHash(ctx.lesson.meko_memory_id)}</span> was updated in place under one id: ${chainChips(ctx, read.hash, read.corrected)}. In this recording, every Claude Code and Codex run decided after a recall retrieved the corrected text.</p>
+      <p class="premise">Original lesson: “${esc(ctx.lesson.premise)}”</p>
+      <ol class="hist">${rows}</ol>`);
+}
+
+function labSection({ card, detail, receipt, v, m, fix, fm, guarded }) {
+  const run = m.kind ? `<p>${labRun(v, m.kind)}</p>${m.collision ? relayTable(m.collision) : ""}<p class="fine">Usage test: ${esc(receipt?.usage_reason ? usageText(receipt) : "none recorded")}.</p>` : "";
+  const fixRun = fix
+    ? `<h4>The tested fix’s run</h4>
+      <p>${labRun(fix.verification, fm.kind)} ${guarded ? `The fix’s numbers are that recorded run, verification #${fix.verification.verification_id}. The guarded transaction is the same loop written out in order; a relay that reads on after a false lease is outside what was measured. The agent’s raw SQL calls the lease and stops there.` : "The copy is the candidate SQL as the agent wrote it."}</p>
+      ${fm.collision ? relayTable(fm.collision) : ""}
+      ${guarded ? `<h4>Agent’s candidate SQL · decision <code>${esc(fix.card.decision_id)}</code></h4><pre>${markSql(fix.detail.candidate_sql, { baseline: detail.candidate_sql || "" })}</pre><div class="acts"><button class="btn" data-copy="raw">${GLYPH.copy}<span>Copy agent’s raw SQL</span></button></div>` : ""}`
+    : "";
+  return more("Lab setup", `
+      ${run}${fixRun}
+      <p class="fine">Times are UTC and come from stored rows. Meko searches carry no time of their own: the ledger stores search order, rank and score, not a time per search. Bars count batches, sends and rows; they are not drawn to time.</p>
+      <p class="fine">Decision <code>${esc(card.decision_id)}</code> · runner session <code>${esc(detail.runner_session_id)}</code>${detail.meko_conversation_id ? ` · Meko conversation <code>${shortHash(detail.meko_conversation_id)}</code>` : ""} · ${plural(detail.lineage.length, "lineage row")} in AMP <code>recall.lineage</code>${v ? ` · verification #${v.verification_id} in <code>recall.verifications</code>` : ""}${receipt ? ` · receipt in <code>recall.reruns</code>` : ""}.</p>`);
+}
+
 export function drawerHTML(detail, ctx) {
   const card = detail.card;
-  const L = ctx.recall.lesson_key;
   const receipt = receiptFor(detail, ctx.recall.recall_id);
   const v = receipt ? verificationFor(detail, receipt.recall_id) : null;
   const read = lessonSeen(detail, ctx);
-  const seen = read.hash;
-  const current = ctx.lesson.memory_hash;
-  const tool = toolName(card.tool);
-  const flipped = card.flipped_by_recall_id != null;
-  const head = HEAD[card.verdict];
   const hold = card.verdict === "hold";
   const rejected = card.verdict === "reject";
-  const atSubmit = hold && !flipped;
-  const saw = sawLesson(read, L);
-  const around = recallsAround(ctx.chain, card.decided_at);
-  const sweptBy = byId(ctx, receipt?.recall_id) || ctx.recall;
-  const first = flipped ? firstHold(detail) : null;
-  const firstBy = first ? byId(ctx, first.recall_id) : null;
-  const shownRecall = card.after_recall && around.before ? around.before : ctx.recall;
-  const conflict = receipt && receipt.old_verdict !== card.original_verdict;
-  const afterName = around.before ? recallName(around.before) : null;
-
-  const dated = `${utc(card.decided_at, { seconds: true })}: ${afterName ? `after ${afterName}` : "before any recall"}${around.after ? ` and before ${recallName(around.after)}` : ""}`;
-  let sentence;
-  if (rejected) sentence = `Rejected at submission, ${dated}. <b>${detail.candidate_sql ? "The approval check did not pass this SQL" : "The answer carried no SQL for the approval check to pass"}</b>, and a recall sweep leaves a rejection as it is. ${recallName(sweptBy)}: ${esc(receipt?.summary || card.headline)}.`;
-  else if (flipped && card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>${saw}</b>, then submitted SQL that still depends on the old premise. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
-  else if (flipped) sentence = `${tool} built on <b>“${esc(ctx.lesson.premise)}”</b> That premise is now false. <b>Rerun on YugabyteDB by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
-  else if (atSubmit) sentence = `Held at submission, ${dated}. <b>${esc(receipt?.summary || card.headline)}</b>.`;
-  else if (card.after_recall) sentence = `Decided after recall ${afterName}. ${tool} <b>${saw}</b> and submitted SQL that passes. <b>Rerun by ${recallName(sweptBy)}: ${esc(receipt?.summary)}.</b>`;
-  else sentence = `${tool} ${saw}, but <b>didn’t build on it</b>. Ended approved.`;
-
-  const source = read.memory || read.kb;
-
-  const searchStep = step(null, "", "What the agent read in Meko", `
-    <p>Before writing SQL, ${tool}${card.model ? ` (<code>${esc(card.model)}</code>)` : ""} ran ${plural(detail.search_count || read.searches, "context_search", "context_searches")} on the team datapack as <code>${esc(card.agent_id)}</code>. The ledger stores search order, rank and score, not a time per search.</p>
-    <dl class="kv">
-      ${source ? `<dt>Query</dt><dd class="q">“${esc(source.query)}”</dd>` : ""}
-      <dt>Memory</dt><dd>${read.memory ? `<span class="chip">${shortHash(read.memory.item_id)}</span> ${esc(L)} at <b>rank ${read.memory.rank}</b>, score ${score3(read.memory.score)}` : `no memory row for ${esc(L)} in this decision’s lineage, so no version or rank is recorded`}</dd>
-      ${read.kb ? `<dt>Knowledge</dt><dd>chunk <span class="chip">${shortHash(read.kb.item_id)}</span> rank ${read.kb.rank}, rerank <b>${score3(read.kb.score)}</b></dd>` : ""}
-      ${read.memory ? `<dt>Hash seen</dt><dd><span class="chip ${seen === current ? "y" : read.corrected ? "" : "s"}">${shortHash(seen)}</span> ${seen === current ? "the current version" : `${read.corrected ? "corrected, since amended; " : "stale; "}current is <span class="chip y">${shortHash(current)}</span>`}</dd>` : ""}
-      <dt>Lesson by</dt><dd><code>${esc(ctx.lesson.author_agent)}</code>, approved by ${esc(ctx.lesson.approved_by || "—")}</dd>
-      ${ctx.lesson.artifact_sha256 ? `<dt>Evidence</dt><dd>artifact sha-256 <span class="chip">${shortHash(ctx.lesson.artifact_sha256)}</span></dd>` : ""}
-    </dl>`);
-
-  const note = answerNote(detail);
-  const submitStep = step(card.decided_at, "", "What it submitted", `
-    <p>${card.original_verdict === "approve" ? "Decision recorded: the approval check passed it onto the release board." : `Decision recorded with a first verdict of <b>${esc(card.original_verdict)}</b>.`}</p>
-    ${detail.candidate_sql ? `<pre>${markSql(detail.candidate_sql, { bad: hold ? badPatterns(detail.candidate_sql) : [] })}</pre>` : ""}
-    ${note ? `<blockquote>${tool}: “${esc(note)}”</blockquote>` : ""}`);
-
-  const earlyHold = firstBy && firstBy.recall_id !== sweptBy.recall_id
-    ? `<p class="s">First held ${utc(first.rerun_at, { seconds: true })} by ${recallName(firstBy)}, on the usage test alone. ${recallName(sweptBy)} added the YugabyteDB rerun below.</p>`
-    : "";
-  const laterSweep = card.after_recall && shownRecall.recall_id !== sweptBy.recall_id
-    ? `<p class="s">A later amendment, ${recallName(sweptBy)} at ${utcClock(sweptBy.recalled_at)} UTC, swept this decision.</p>`
-    : "";
-  const recallStep = step(shownRecall.recalled_at, "r", `Recall ${recallName(shownRecall)}`, `
-    <p>${esc(shownRecall.recalled_by || "The maintainer")}: ${esc(shownRecall.reason)}. The memory was updated in place under the same id. In this recording, every Claude Code and Codex run decided after a recall retrieved the corrected text.</p>
-    <dl class="kv">
-      <dt>Memory</dt><dd><span class="chip">${shortHash(ctx.lesson.meko_memory_id)}</span> one id, every version</dd>
-      <dt>Versions</dt><dd>${chainChips(ctx, seen, read.corrected)}</dd>
-      ${shownRecall.kb_document_id ? `<dt>Knowledge</dt><dd>doc <span class="chip">${shortHash(shownRecall.kb_document_id)}</span> ${plural(shownRecall.kb_chunks ?? 0, "chunk")}${shownRecall.superseded_kb_document_id ? `, replaced <span class="chip s">${shortHash(shownRecall.superseded_kb_document_id)}</span>` : ""}</dd>` : ""}
-      ${shownRecall.trace_message_id ? `<dt>Trace</dt><dd>message <span class="chip">${shortHash(shownRecall.trace_message_id)}</span> appended to the lesson’s decision trace</dd>` : ""}
-    </dl>
-    ${earlyHold}${laterSweep}`);
-
-  const m = measured(v);
-  let measureStep;
-  if (v && (m.trace || m.nums)) {
-    measureStep = step(v.ran_at, v.outcome === "fail" ? "y" : "g", `What YugabyteDB measured · ${recallName(sweptBy)}`, `
-      <p>${HARNESS[m.kind](v)} Engine <code>${esc(v.engine)}</code> ${esc((v.engine_version || "").replace(/^PostgreSQL [^-]+-YB-/, ""))}: ${labSetup(v, m.kind)}.</p>
-      ${m.trace}${m.nums}
-      ${receipt?.usage_reason ? `<p class="s">Usage test: ${esc(usageText(receipt))}.</p>` : ""}`);
-  } else {
-    measureStep = step(receipt?.rerun_at, head.num, `The rerun · ${recallName(sweptBy)}`, `
-      <p>${esc(receipt ? usageText(receipt) : "No usage recorded.")}</p>
-      <dl class="kv"><dt>Relied on premise</dt><dd><span class="chip ${receipt?.relied ? "y" : "g"}">${receipt?.relied ? "yes" : "no"}</span></dd>
-      <dt>Database test</dt><dd>${receipt?.outcome === "not_applicable" ? "no applicable test, nothing was rerun: " : ""}${esc(receipt?.summary || "—")}</dd></dl>`);
-  }
-
-  let lastStep;
-  const fix = ctx.fix;
-  if (hold && fix) {
-    const fm = measured(fix.verification);
-    const guarded = guardedClaim(fix.detail.candidate_sql);
-    const raw = `<pre>${markSql(fix.detail.candidate_sql, { baseline: detail.candidate_sql })}</pre>`;
-    lastStep = step(fix.verification.ran_at, "g", "The tested fix", `
-      <p>${toolName(fix.card.tool)} wrote this after the recall, on ${esc(fix.card.ticket)} (${utc(fix.card.decided_at)}). ${receipt?.outcome === "fail" ? "The same rerun passed it." : "Its YugabyteDB rerun passed."}</p>
-      ${guarded
-        ? `<h4 class="sqlh">Guarded transaction · what Copy gives you</h4><pre class="guarded">${markSql(guarded, { baseline: fix.detail.candidate_sql })}</pre>
-      <p class="s">The lease is its own statement, before anything is read. If it returns <code>false</code>, <code>ROLLBACK</code> and move to the next tenant: never read the checkpoint without it, never wait. On <code>true</code>, bind the checkpoint row as <code>$2, $3</code> and, after sending, the last sent <code>(enqueued_at, msg_id)</code> as <code>$4, $5</code>. <code>COMMIT</code> releases the lease.</p>
-      <h4 class="sqlh">Agent’s candidate SQL · decision <code>${esc(fix.card.decision_id)}</code></h4>${raw}`
-        : raw}
-      ${fm.trace}${fm.nums}
-      <p class="s contract">${HARNESS[fm.kind](fix.verification)} ${guarded ? `The numbers above are that recorded run, verification #${fix.verification.verification_id}. The guarded transaction is the same loop written out in order; a relay that reads on after a false lease is outside what was measured. The agent’s raw SQL calls the lease and stops there.` : "The copy is the candidate SQL as the agent wrote it."}</p>
-      <div class="fixrow">${guarded ? `<button class="btn go" data-copy="fix">${ICON.check}Copy guarded transaction</button><button class="btn" data-copy="raw">Copy agent’s raw SQL</button>` : `<button class="btn go" data-copy="fix">${ICON.check}Copy tested candidate SQL</button>`}<span>Decision <code>${esc(fix.card.decision_id)}</code> · verification #${fix.verification.verification_id}</span></div>`);
-  } else {
-    const from = receipt?.old_verdict || card.original_verdict;
-    const to = receipt?.new_verdict || card.verdict;
-    const outcome = rejected ? "Rejected at submission, and the sweep left it that way." : hold ? (atSubmit ? "Still held: it was held at submission." : "The board keeps it on hold.") : "Ended approved.";
-    const swept = receipt && receipt.recall_id === ctx.recall.recall_id;
-    const endedApproved = tallyOf(ctx.part).kept;
-    const why = receipt?.old_verdict === "reject" && receipt.new_verdict === "approve"
-      ? ` One sweep never turns reject into approve, so the old verdict is left over from an earlier run of this sweep, before the decision was re-imported; reruns now overwrite it.${swept && !hold ? ` The board counts it among the ${num(endedApproved)} that ended approved; the recall summary’s kept (${num(ctx.recall.sweep.kept)}) counts only unchanged verdicts, so it leaves this one out.` : ""}`
-      : "";
-    const clash = conflict ? `<p class="s conflict"><b>Source conflict.</b> This receipt’s old verdict (<b>${esc(receipt.old_verdict)}</b>) differs from the decision row’s original verdict (<b>${esc(card.original_verdict)}</b>). Both are shown as stored.${why}</p>` : "";
-    lastStep = step(receipt?.rerun_at, head.num, `Verdict after ${recallName(sweptBy)}`, `
-      <p><b>Stored receipt: ${esc(from)} → ${esc(to)}.</b> ${outcome}</p>${clash}
-      ${card.verdict === "approve" ? `<div class="fixrow"><button class="btn go" data-copy="self">${ICON.check}Copy this SQL</button></div>` : ""}`);
-  }
-
-  const ordered = card.after_recall ? [recallStep, searchStep, submitStep, measureStep, lastStep] : [searchStep, submitStep, recallStep, measureStep, lastStep];
-  const headCls = atSubmit ? "hold grey" : head.cls;
-  const flagText = afterName ? `Decided after ${afterName}` : "Arrived after the recall";
-  const flag = card.after_recall ? `<div class="flag${hold ? "" : " g"}">${esc(flagText)}</div>` : "";
-  const earlierHold = firstBy && firstBy.recall_id !== sweptBy.recall_id ? ` · first held ${utc(first.rerun_at, { seconds: true })} by ${recallName(firstBy)}` : "";
-  const holdLine = earlierHold || (flipped && receipt ? ` · held ${utc(receipt.rerun_at, { seconds: true })} by ${recallName(sweptBy)}` : "");
-  const cmp = comparisonOf(ctx, card.decision_id);
-  const compare = cmp?.exact ? `<a class="cmplink" href="#hold=${encodeURIComponent(card.decision_id)}" data-hold="${esc(card.decision_id)}">Compare this hold with the tested fix${ICON.arrow}</a>` : "";
-  return `<div class="dhead ${headCls}${flag ? " flagged" : ""}">${flag}<button class="close" data-close aria-label="Close trace"><svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12"/></svg></button>
-      <div class="state">${head.state}</div>
-      <div class="tk">${esc(card.ticket)} · ${esc(L)}</div>
-      <div class="who"><b>${tool}</b> · decided ${utc(card.decided_at, { seconds: true })}${holdLine}</div>
-      ${outcomeMark(receipt?.outcome, atSubmit ? " · held at submission" : rejected ? " · rejected at submission" : "")}
-    </div>
+  const atSubmit = hold && card.flipped_by_recall_id == null;
+  const fix = hold ? ctx.fix : null;
+  const f = {
+    card, detail, ctx, receipt, v, read, hold, rejected, atSubmit, fix,
+    L: ctx.recall.lesson_key,
+    tool: toolName(card.tool),
+    sweptBy: byId(ctx, receipt?.recall_id) || ctx.recall,
+    m: measured(v),
+    fm: fix ? measured(fix.verification) : null,
+    guarded: fix ? guardedClaim(fix.detail.candidate_sql) : null,
+  };
+  const state = stateOf(card, receipt);
+  const readFix = hold && !atSubmit && card.after_recall && read.corrected;
+  return `<header class="dhead ${state.cls}">
+      <div class="did">
+        <div class="stline"><div class="state">${state.word}</div>${readFix ? `<span class="flag">read the fix</span>` : ""}</div>
+        <p class="meta"><span class="tk">${esc(card.ticket)}</span><span class="who">${f.tool}</span><time datetime="${esc(card.decided_at)}">${utc(card.decided_at, { seconds: true })}</time></p>
+      </div>
+      <button class="close" data-close aria-label="Close evidence">${GLYPH.close}</button>
+    </header>
     <div class="dscroll">
-      <p class="plain"><b>Plain English:</b> ${plainLine(card, detail, ctx, v, receipt, { hold, atSubmit, rejected })}</p><p class="onesent">${sentence}</p>${compare}
-      <p class="timer">The whole decision in five steps. Times are UTC and come from stored rows; Meko searches carry no time of their own.</p>
-      <ol class="steps">${ordered.map((s, i) => s.html(i + 1)).join("")}</ol>
-      <p class="srcs">Decision <code>${esc(card.decision_id)}</code> · runner session <code>${esc(detail.runner_session_id)}</code>${detail.meko_conversation_id ? ` · Meko conversation <code>${shortHash(detail.meko_conversation_id)}</code>` : ""} · ${plural(detail.lineage.length, "lineage row")} in AMP <code>recall.lineage</code>${v ? ` · verification #${v.verification_id} in <code>recall.verifications</code>` : ""}${receipt ? ` · receipt in <code>recall.reruns</code>` : ""}.</p>
+      <p class="plain"><b>Plain English:</b> ${plainLine(card, detail, ctx, v, receipt, f)}</p>
+      ${verdictSection(f)}
+      ${sqlSection(f)}
+      ${fix ? fixSection(f) : ""}
+      <div class="mores">${mekoSection(f)}${historySection(f)}${labSection(f)}</div>
     </div>`;
+}
+
+export const renderDrawer = (ctx) => drawerHTML(ctx.detail, ctx);
+
+const COPIED = { fix: (ctx) => fixCopy(guardedClaim(ctx.fix?.detail.candidate_sql)).done, raw: () => "Agent’s raw SQL copied.", self: () => "SQL copied.", link: () => "Link copied." };
+const RESTORE = new WeakMap();
+
+function copySource(kind, ctx) {
+  if (kind === "link") return location.href;
+  const fixSql = ctx.fix?.detail.candidate_sql;
+  const sql = kind === "fix" ? guardedClaim(fixSql) || fixSql : kind === "raw" ? fixSql : ctx.detail?.candidate_sql;
+  return sql ? `${sql.trim()}\n` : null;
+}
+
+async function copy(btn, ctx) {
+  const kind = btn.dataset.copy;
+  const text = copySource(kind, ctx);
+  if (!text || !(await copyText(text, ctx.toast))) return;
+  const was = RESTORE.get(btn) || { label: btn.innerHTML, timer: null };
+  clearTimeout(was.timer);
+  btn.style.minWidth = `${btn.offsetWidth}px`;
+  btn.dataset.done = "1";
+  btn.innerHTML = `${GLYPH.check}<span>Copied</span>`;
+  ctx.toast(COPIED[kind](ctx));
+  RESTORE.set(btn, {
+    label: was.label,
+    timer: setTimeout(() => {
+      delete btn.dataset.done;
+      btn.innerHTML = was.label;
+      RESTORE.delete(btn);
+    }, 2000),
+  });
+}
+
+export function bindDrawer(root, ctx) {
+  root.onclick = (e) => {
+    const hit = (selector) => e.target.closest(selector);
+    const plain = e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey;
+    const copyButton = hit("[data-copy]");
+    const hold = hit("[data-hold]");
+    const card = hit("[data-card]");
+    if (hit("[data-close]")) {
+      e.preventDefault();
+      ctx.closeCard();
+    } else if (copyButton) {
+      e.preventDefault();
+      copy(copyButton, ctx);
+    } else if (hold && plain) {
+      e.preventDefault();
+      ctx.openCompare(hold.dataset.hold, hold);
+    } else if (card && plain) {
+      e.preventDefault();
+      ctx.openCard(card.dataset.card, card);
+    }
+  };
 }

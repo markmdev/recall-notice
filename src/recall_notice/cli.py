@@ -1,15 +1,18 @@
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
 
 from . import config, evidence, legacy, meko, recall, rerun, runner, seed, selflearning, store
+from .lessons import CATALOG, SQL_INPUT, sql_statements, usage_test
 from .tickets import TICKETS
-from .verify import contention
+from .verify import contention, cursor
 
 ROOT = Path(__file__).resolve().parents[2]
 LESSONS = ROOT / "lessons"
+BUNDLED_RECALLS = ("HOOK-58", "PAGE-9")
 
 
 def _store(s):
@@ -120,29 +123,68 @@ def cmd_selflearning(a, s):
                 "top": [(t.get("kind"), t.get("id"), round(t.get("score") or 0, 4)) for t in v.top_results[:3]]})
 
 
+def recalled_lessons(results: dict) -> set[str]:
+    return {r["lesson_key"] for r in results["recalls"]}
+
+
+def verifier_for(statements, lesson: str | None) -> str | None:
+    covers = {"relay_contention": contention.classify, "cursor_depth": cursor.reads_audit}
+    return next((name for name in ([CATALOG[lesson].verifier] if lesson else covers) if name and covers[name](statements)), None)
+
+
+def check_sql(sql: str, lesson: str | None = None, *, recalled=BUNDLED_RECALLS) -> dict:
+    if lesson is not None and lesson not in recalled:
+        raise ValueError("unknown recalled lesson")
+    out = {"lesson": lesson, "test": None, "relied_on_recalled_premise": False, "can_verify": False}
+    statements = sql_statements(sql)
+    if not any(re.search(SQL_INPUT, s.normalized) for s in statements):
+        message = "That doesn't look like a SQL statement to check." if statements else "Paste a SQL statement to check."
+        return {**out, "verdict": "cant_check", "reason": "no SQL to check", "message": message}
+    for key in ([lesson] if lesson else sorted(recalled)):
+        usage = usage_test(key, statements)
+        if CATALOG[key].verifier == "relay_contention":
+            reason = contention.unevaluable_lease(statements)
+            if reason:
+                return {**out, "lesson": key, "test": usage.test, "verdict": "cant_check",
+                        "held_at_submission": True, "reason": reason}
+        if usage.relied or lesson:
+            return {"lesson": key, "test": usage.test, "relied_on_recalled_premise": usage.relied,
+                    "can_verify": bool(verifier_for(statements, key)),
+                    "verdict": "hold" if usage.relied else "clear", "reason": usage.reason}
+    return {**out, "can_verify": bool(verifier_for(statements, None)), "verdict": "clear", "reason": "submitted SQL does not depend on any recalled premise"}
+
+
 def cmd_check_sql(a, s):
-    from .lessons import CATALOG, normalize_sql, usage_test
-    from_stdin = a.file == "-"
-    name = "<stdin>" if from_stdin else Path(a.file).name
-    sql = sys.stdin.read() if from_stdin else Path(a.file).read_text()
-    if not normalize_sql(sql):
-        print(f"recall-notice check-sql: error: no SQL to check in {name}", file=sys.stderr)
+    recalled = recalled_lessons(json.loads(s.snapshot_path.read_text())["results"]) if s.snapshot_path.is_file() else BUNDLED_RECALLS
+    lesson, file = a.lesson, a.file
+    if lesson is not None and lesson not in recalled:
+        if file is not None or lesson in CATALOG:
+            print("recall-notice check-sql: unknown recalled lesson", file=sys.stderr)
+            sys.exit(2)
+        lesson, file = None, lesson
+    path = Path(file) if file and file != "-" else None
+    name = path.name if path else "<stdin>"
+    try:
+        sql = path.read_text() if path else sys.stdin.read()
+    except OSError as err:
+        print(f"recall-notice check-sql: error: {name}: {err.strerror}", file=sys.stderr)
         sys.exit(2)
-    u = usage_test(a.lesson, sql)
-    out = {"lesson": a.lesson, "file": name, "relied_on_recalled_premise": u.relied, "test": u.test, "reason": u.reason}
-    failed = u.relied
-    verifier = CATALOG[a.lesson].verifier
-    placeholder = contention.unevaluable_lease(sql) if verifier == "relay_contention" else None
-    if placeholder:
-        out["held_at_submission"] = True
-        out["reason"] = placeholder
-        failed = True
+    out = check_sql(sql, lesson, recalled=recalled)
+    if out["verdict"] == "cant_check" and not out.get("held_at_submission"):
+        print(f"recall-notice check-sql: error: {out['reason']} in {name}. {out['message']}", file=sys.stderr)
+        sys.exit(2)
+    out["file"] = name
     if a.verify:
-        outcome, metrics, _ = rerun.run_verifier(verifier, sql, s.yb_dsn)
+        verifier = verifier_for(sql_statements(sql), out["lesson"])
+        if verifier:
+            outcome, metrics, _ = rerun.run_verifier(verifier, sql, s.yb_dsn)
+        else:
+            outcome, metrics = "not_applicable", {"reason": "no applicable database verifier"}
         out["rerun"] = {"verifier": verifier, "outcome": outcome, "summary": rerun.summarize(verifier, outcome, metrics)}
-        failed = failed or outcome == "fail"
+        if outcome == "fail":
+            out["verdict"] = "hold"
     _print(out)
-    sys.exit(1 if failed else 0)
+    sys.exit(0 if out["verdict"] == "clear" else 1)
 
 
 def cmd_export(a, s):
@@ -206,8 +248,8 @@ def parser() -> argparse.ArgumentParser:
     x.set_defaults(fn=cmd_selflearning)
     x = sub.add_parser("check-sql", help="exit 1 if SQL depends on a recalled premise, leaves its lease key as a placeholder the approval "
                                          "check holds, or (with --verify) fails the YugabyteDB rerun; exit 2 if there is no SQL")
-    x.add_argument("lesson", choices=["HOOK-58", "PAGE-9"])
-    x.add_argument("file", nargs="?", default="-", help="SQL file; omit it or pass - to read standard input")
+    x.add_argument("lesson", nargs="?", help="limit the check to one recalled lesson, e.g. HOOK-58")
+    x.add_argument("file", nargs="?", help="SQL file; omit it or pass - to read standard input")
     x.add_argument("--verify", action="store_true")
     x.set_defaults(fn=cmd_check_sql)
     x = sub.add_parser("export")

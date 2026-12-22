@@ -1,18 +1,49 @@
 import { api } from "./api.js";
 import { esc, parseTime, toolName, utcDay } from "./fmt.js";
 import * as M from "./model.js";
-import { ICON, recallTab, renderBoard } from "./board.js";
-import { compareHTML } from "./compare.js";
-import { drawerHTML } from "./drawer.js";
-import { renderResults } from "./results.js";
+import * as Board from "./board.js";
+import { unreachable } from "./check.js";
+import * as Compare from "./compare.js";
+import * as Drawer from "./drawer.js";
+import * as Results from "./results.js";
 
 const B = document.body;
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const BACKGROUND = ["header.bar", "#deck", "#ctl", "#board", "#results"];
-const STOPS = 'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])';
-const S = { data: null, route: null, active: null, ctx: null, openId: null, compare: null, lastFocus: null, run: null, reported: null, epoch: 0 };
+const { ICON } = Board;
+export const mounts = {
+  check: $("#check"),
+  recalls: $("#recalls"),
+  pane: $("#pane"),
+  results: $("#results"),
+};
+const boardRoot = mounts.recalls;
+const docked = matchMedia("(min-width: 1180px)");
+const STOPS = 'a[href], button:not([disabled]), summary, input, textarea, select, [tabindex]:not([tabindex="-1"])';
+const S = { data: null, route: null, active: null, ctx: null, openId: null, compare: null, lastFocus: null, run: null, check: null, reported: null, refresh: null, placed: false, epoch: 0 };
 const bump = () => ++S.epoch;
+
+function mount(root, ctx, render, bind) {
+  root.innerHTML = render(ctx);
+  bind?.(root, ctx);
+}
+
+function surfaceContext(D) {
+  return { board: D.board, results: D.results, details: D.details, recalls: D.recalls, openCard, openCompare, closeCard, selectRecall, toast };
+}
+
+const checkContext = () => ({
+  get board() { return S.data.board; },
+  get results() { return S.data.results; },
+  get recalls() { return S.data.recalls; },
+  contextFor, openCard, openCompare, toast,
+});
+
+async function contextFor(key) {
+  const named = (D) => D.recalls.find((r) => r.lesson_key === key);
+  const D = named(S.data) ? S.data : await refreshLedger();
+  return named(D) ? buildCtx(D, named(D)) : null;
+}
 
 function toast(msg) {
   const t = $("#toast");
@@ -101,7 +132,7 @@ function readRoute(D = S.data) {
   const hold = /^#hold=(.+)$/.exec(location.hash);
   return {
     results,
-    recall: (D.recalls.find((r) => r.lesson_key === q.get("recall")) || D.recalls[0]).recall_id,
+    recall: (D.recalls.find((r) => r.lesson_key === q.get("recall")) || M.defaultRecall(D.recalls)).recall_id,
     open: results ? null : q.get("open"),
     hold: results || !hold ? null : decode(hold[1]),
   };
@@ -131,50 +162,61 @@ async function prepare(D, route) {
   await (r.results ? reportOf(D) : buildCtx(D, recallOf(D, r.recall)));
 }
 
-const boardUrl = () => M.boardPath(S.data.recalls, { recall: recallOf(S.data, S.active), open: S.openId, hold: S.compare });
+const boardUrl = (pane = {}) => M.boardPath(S.data.recalls, { recall: recallOf(S.data, S.active), ...pane });
 
-function syncUrl() {
+function pushRoute(url, fromBoard = null) {
+  // WHY: each entry carries its own scrollY and popstate puts it back, unless closing the pane has already placed the row.
+  history.scrollRestoration = "manual";
+  history.replaceState({ ...history.state, scrollY: fromBoard?.scrollY ?? window.scrollY }, "");
+  history.pushState(fromBoard ? { pane: true } : null, "", url);
+}
+
+function syncUrl(fromBoard) {
   if (B.dataset.view !== "board") return;
-  const url = boardUrl();
-  if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url);
+  const url = boardUrl({ open: S.openId, hold: S.compare });
+  if (fromBoard && B.dataset.open !== "1" && (S.openId || S.compare)) {
+    pushRoute(url, fromBoard);
+  } else {
+    const anchor = !S.openId && !S.compare && ["#check", "#recalls"].includes(location.hash) ? location.hash : "";
+    if (url + anchor !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url + anchor);
+  }
 }
 
 function keepFocus(root, render) {
   const el = root.contains(document.activeElement) ? document.activeElement : null;
-  const again = el?.id ? `#${el.id}` : el?.dataset.recall ? `[data-recall="${el.dataset.recall}"]` : null;
+  const again = el?.id ? `#${el.id}` : null;
   render();
   if (again) $(again, root)?.focus({ preventScroll: true });
 }
 
 function renderControls() {
-  const D = S.data;
+  if (S.data.board.mode !== "live") return;
   const run = S.run;
   const busy = run && run.state !== "unread";
-  const tabs = D.recalls
-    .map((r) => `<button class="rtab" data-recall="${r.recall_id}" aria-pressed="${r.recall_id === S.active}"><span class="no">${M.recallNo(r.recall_id)}</span><b>${esc(r.lesson_key)}</b><span class="d">${esc(recallTab(r, M.evidenceFor(D.results, r.lesson_key).scan))}</span></button>`)
-    .join("");
   const sweptBy = S.ctx ? M.recallNo(S.ctx.recall.recall_id) : "";
   const runs = (S.ctx?.targets || [])
     .map((t) => `<button class="mi" data-run-ticket="${esc(t.ticket)}" data-run-tool="${esc(t.tool)}">${ICON.agent}<span>${esc(toolName(t.tool))} on ${esc(t.ticket)}</span><small>Searches Meko and submits SQL; ${sweptBy} then sweeps it</small></button>`)
     .join("");
-  const live = D.board.mode === "live"
-    ? `<div class="demo">
+  const live = `<div class="demo">
       <button class="btn" id="run" popovertarget="opts"${busy ? " disabled" : ""}>${ICON.agent}<span>${busy ? `${run.state === "running" ? "Running" : "Loading"} ${esc(run.who)}…` : "Run live agent"}</span></button>
       <div class="menu" id="opts" popover role="group" aria-label="Start a real agent run"><span class="dlabel">Live · starts a real run</span>${runs}</div>
-    </div>${run?.state === "unread" ? `<p class="runmsg"><span>${esc(run.who)} finished, but the board couldn’t reload: ${esc(run.error)}.</span><button class="btn" data-reload>Reload the board</button></p>` : ""}`
-    : "";
-  keepFocus($("#ctl"), () => ($("#ctl").innerHTML = `<div class="wrap"><div class="recalls" role="group" aria-label="Choose a recall">${tabs}</div>${live}</div>`));
+    </div>${run?.state === "unread" ? `<p class="runmsg"><span>${esc(run.who)} finished, but the board couldn’t reload: ${esc(run.error)}.</span><button class="btn" data-reload>Reload the board</button></p>` : ""}`;
+  keepFocus($("#ctl"), () => ($("#ctl").innerHTML = `<div class="wrap">${live}</div>`));
   const menu = $("#opts");
-  if (!menu) return;
-  menu.addEventListener("toggle", (e) => {
-    if (e.newState !== "open") return;
-    const r = $("#run").getBoundingClientRect();
-    menu.style.top = `${r.bottom + 6}px`;
-    menu.style.right = `${Math.max(8, innerWidth - r.right)}px`;
-  });
+  menu.addEventListener("toggle", positionMenu);
   menu.addEventListener("focusout", (e) => {
     if (!menu.contains(e.relatedTarget) && e.relatedTarget !== $("#run")) closeMenu();
   });
+}
+
+function positionMenu() {
+  const menu = $("#opts:popover-open");
+  if (!menu) return;
+  const r = $("#run").getBoundingClientRect();
+  if (r.bottom < 0 || r.top > innerHeight) return closeMenu();
+  const top = r.bottom + 6 + menu.offsetHeight <= innerHeight ? r.bottom + 6 : r.top - menu.offsetHeight - 6;
+  menu.style.top = Math.max(8, top) + "px";
+  menu.style.left = Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8)) + "px";
 }
 
 function closeMenu() {
@@ -182,57 +224,99 @@ function closeMenu() {
   if (menu?.matches(":popover-open")) menu.hidePopover();
 }
 
-function setView(results) {
+function setView({ results, open, hold }) {
   B.dataset.view = results ? "results" : "board";
-  $("#board").hidden = results;
-  $("#ctl").hidden = results;
-  $("#deck").hidden = results;
+  $$("#check, #recalls").forEach((el) => (el.hidden = results));
+  $("#ctl").hidden = results || S.data.board.mode !== "live";
   $("#results").hidden = !results;
-  $$(".views a").forEach((a) => (a.getAttribute("href") === (results ? "/results" : "/") ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
+  const active = results ? "/results" : open || hold || location.hash === "#recalls" ? "/#recalls" : "/";
+  $$(".views a").forEach((a) => (a.getAttribute("href") === active ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
   document.title = results ? "Results · Recall Notice" : "Recall Notice";
 }
 
-async function restore(route) {
+async function transition(route, fromBoard = null) {
   const D = S.data;
   const epoch = bump();
   S.route = route;
+  S.placed = false;
   closeMenu();
-  const r = await resolve(D, route);
-  if (epoch !== S.epoch) return false;
-  setView(r.results);
-  if (r.results) {
-    hideDrawer();
-    await showResults(D);
-    return epoch === S.epoch;
+  try {
+    const r = await resolve(D, route);
+    if (epoch !== S.epoch) return false;
+    setView(r);
+    if (r.results) {
+      hideDrawer();
+      await showResults(D);
+      return epoch === S.epoch;
+    }
+    const board = boardRoot;
+    if (S.active !== r.recall) board.setAttribute("aria-busy", "true");
+    const ctx = await buildCtx(D, recallOf(D, r.recall));
+    if (epoch !== S.epoch) return false;
+    if (S.ctx !== ctx) {
+      S.active = r.recall;
+      S.ctx = ctx;
+      if (!S.check) {
+        const check = checkContext();
+        mounts.check.innerHTML = Board.renderCheck(check);
+        S.check = Board.bindCheck(mounts.check, check);
+      }
+      mount(board, { ...surfaceContext(D), ...ctx }, Board.renderRecalls, Board.bindRecalls);
+      renderControls();
+    }
+    if (r.hold || r.open) {
+      S.openId = r.open;
+      S.compare = r.hold;
+      syncUrl(fromBoard);
+      showDrawer(ctx, r.hold ? "compare" : "receipt", r.hold || r.open, fromBoard);
+    } else {
+      hideDrawer();
+      syncUrl();
+    }
+    return true;
+  } finally {
+    if (epoch === S.epoch) boardRoot.removeAttribute("aria-busy");
   }
-  const board = $("#board");
-  if (S.active !== r.recall) board.setAttribute("aria-busy", "true");
-  const ctx = await buildCtx(D, recallOf(D, r.recall));
-  if (epoch !== S.epoch) return false;
-  if (S.ctx !== ctx) {
-    S.active = r.recall;
-    S.ctx = ctx;
-    board.innerHTML = renderBoard(ctx);
-    renderControls();
+}
+
+async function restore(route, fromBoard = null) {
+  const D = S.data;
+  try {
+    return await transition(route, fromBoard);
+  } catch (err) {
+    if (!unreachable(err)) throw err;
+    if (S.route === route && S.data === D) showFailure(D, route, err);
+    return false;
   }
-  board.removeAttribute("aria-busy");
-  if (r.hold) {
-    S.openId = null;
-    S.compare = r.hold;
-    showDrawer(compareHTML(ctx, r.hold), "compare", r.hold);
-  } else if (r.open) {
-    S.compare = null;
-    S.openId = r.open;
-    showDrawer(drawerHTML(D.details.get(r.open), ctx), "receipt", r.open);
-  } else hideDrawer();
-  syncUrl();
-  return true;
+}
+
+function showFailure(D, route, err) {
+  setView({ results: route.results });
+  hideDrawer();
+  const retry = () => go({});
+  if (route.results) return void showState(mounts.results, "error", err.message, retry);
+  S.active = null;
+  S.ctx = null;
+  const asked = M.boardPath(D.recalls, { recall: recallOf(D, route.recall), open: route.open, hold: route.hold });
+  history.replaceState(history.state, "", asked);
+  showState(boardRoot, "error", err.message, retry);
 }
 
 const go = (change) => restore({ ...readRoute(), ...change });
-const openCard = (id) => go({ open: id, hold: null });
-const openCompare = (ref) => go({ hold: ref, open: null });
-const closeCard = () => B.dataset.open === "1" && go({ open: null, hold: null });
+const selectRecall = (id) => go({ recall: Number(id), open: null, hold: null });
+const openCard = (id, trigger) => openPane({ open: id, hold: null }, trigger);
+const openCompare = (ref, trigger) => openPane({ hold: ref, open: null }, trigger);
+
+function openPane(change, trigger = document.activeElement) {
+  const fromBoard = mounts.pane.contains(trigger) ? null : { trigger, scrollY: window.scrollY };
+  return restore({ ...readRoute(), ...change }, fromBoard);
+}
+
+function closeCard() {
+  if (B.dataset.open !== "1") return;
+  if (history.state?.pane) history.back();
+  else go({ open: null, hold: null });
+}
 
 async function runLive(ticket, tool) {
   const who = `${toolName(tool)} on ${ticket}`;
@@ -251,10 +335,47 @@ async function runLive(ticket, tool) {
   await showRun();
 }
 
+const routeIn = (D) => ({ ...S.route, recall: (recallOf(D, S.route.recall) || M.defaultRecall(D.recalls)).recall_id });
+
 function wanted(D, run) {
-  const route = { ...S.route, recall: (recallOf(D, S.route.recall) || D.recalls[0]).recall_id };
-  const untouched = S.epoch === run.launch;
+  const route = routeIn(D);
+  const untouched = S.epoch === run.launch && !mounts.check.contains(document.activeElement);
   return untouched && run.swept && D.cards.has(run.id) ? { ...route, open: run.id, hold: null } : route;
+}
+
+async function loadLedger(pick) {
+  const D = await fetchLedger();
+  let route;
+  do {
+    route = pick(D);
+    await prepare(D, route);
+  } while (JSON.stringify(route) !== JSON.stringify(pick(D)));
+  return { D, route };
+}
+
+function adopt(D) {
+  S.data = D;
+  renderMode();
+  S.check?.refresh();
+}
+
+function refreshLedger() {
+  S.refresh ||= (async () => {
+    const { D, route } = await loadLedger(routeIn);
+    adopt(D);
+    await restore(route);
+    return D;
+  })().finally(() => (S.refresh = null));
+  return S.refresh;
+}
+
+function renderMode() {
+  const mode = $("#mode");
+  if (!mode) return;
+  const { board } = S.data;
+  const asOf = parseTime(board.as_of);
+  mode.dataset.mode = board.mode;
+  mode.lastChild.textContent = board.mode === "live" ? "Live AMP + Meko" : `Example data is a recorded run from ${utcDay(board.as_of)} ${asOf ? asOf.getUTCFullYear() : ""}`;
 }
 
 async function showRun() {
@@ -263,11 +384,7 @@ async function showRun() {
   let D;
   let route;
   try {
-    D = await fetchLedger();
-    do {
-      route = wanted(D, run);
-      await prepare(D, route);
-    } while (JSON.stringify(route) !== JSON.stringify(wanted(D, run)));
+    ({ D, route } = await loadLedger((next) => wanted(next, run)));
   } catch (err) {
     S.run = { ...run, state: "unread", error: err.message };
     renderControls();
@@ -275,48 +392,101 @@ async function showRun() {
     return;
   }
   S.run = null;
-  S.data = D;
+  adopt(D);
   renderControls();
-  await restore(route);
+  const opensRun = route.open && route.open === run.id && S.epoch === run.launch && B.dataset.open !== "1";
+  await restore(route, opensRun ? { scrollY: window.scrollY } : null);
   toast(run.swept ? `${run.who} finished and was swept.` : `${run.who} finished, but no recall sweep applied: ${run.reason}.`);
 }
 
-const scroller = (drawer) => $(".dscroll, .cscroll", drawer);
+const scroller = (drawer) => $(".dscroll, .cscroll", drawer) || drawer;
 
-function showDrawer(html, kind, id) {
-  const drawer = $("#drawer");
+function keepStill(el, change) {
+  const top = el?.getClientRects().length ? el.getBoundingClientRect().top : null;
+  change();
+  if (top == null || !el.getClientRects().length) return;
+  const moved = el.getBoundingClientRect().top - top;
+  if (moved) window.scrollBy({ top: moved, behavior: "instant" });
+}
+
+function reveal(el) {
+  const r = el.getBoundingClientRect();
+  if (r.top < $("header.bar").getBoundingClientRect().bottom || r.bottom > innerHeight) el.scrollIntoView({ block: "nearest", behavior: "instant" });
+}
+
+const rowOf = (kind, id) => $(`[${kind === "compare" ? "data-hold" : "data-card"}="${CSS.escape(id)}"]`, boardRoot);
+
+function showDrawer(ctx, kind, id, fromBoard) {
+  const drawer = mounts.pane;
   const open = B.dataset.open === "1";
-  const place = open && drawer.dataset.kind === kind && drawer.dataset.shown === id ? { top: scroller(drawer).scrollTop, stop: $$(STOPS, drawer).indexOf(document.activeElement) } : null;
-  if (!open) S.lastFocus = document.activeElement;
-  drawer.innerHTML = html;
-  drawer.dataset.kind = kind;
-  drawer.dataset.shown = id;
-  drawer.setAttribute("aria-label", kind === "compare" ? "Hold comparison" : "Decision trace");
-  drawer.scrollTop = 0;
-  B.dataset.open = "1";
-  setInert(true);
+  const here = document.activeElement;
+  const place = open && drawer.dataset.kind === kind && drawer.dataset.shown === id ? { top: scroller(drawer).scrollTop, stop: $$(STOPS, drawer).indexOf(here) } : null;
+  const elsewhere = place && !fromBoard && here !== B && !drawer.contains(here);
+  if (!open || fromBoard) S.lastFocus = fromBoard?.trigger || here;
+  const pane = { ...surfaceContext(S.data), ...ctx, kind, id, detail: ctx.details.get(id) };
+  keepStill(fromBoard?.trigger || rowOf(kind, id), () => {
+    drawer.dataset.kind = kind;
+    drawer.dataset.shown = id;
+    drawer.setAttribute("aria-label", kind === "compare" ? "Hold comparison" : "Decision trace");
+    if (kind === "compare") {
+      mount(drawer, pane, Compare.renderCompare, Compare.bindCompare);
+    } else {
+      mount(drawer, pane, Drawer.renderDrawer, Drawer.bindDrawer);
+    }
+    drawer.hidden = false;
+    drawer.scrollTop = 0;
+    B.dataset.open = "1";
+    syncModal();
+  });
   if (place) scroller(drawer).scrollTop = place.top;
-  ((place && $$(STOPS, drawer)[place.stop]) || drawer).focus({ preventScroll: true });
+  if (!elsewhere) ((place && $$(STOPS, drawer)[place.stop]) || drawer).focus({ preventScroll: true });
 }
 
 function hideDrawer() {
+  const kind = S.openId ? "receipt" : "compare";
   const shown = S.openId || S.compare;
   S.openId = null;
   S.compare = null;
   if (B.dataset.open !== "1") return;
-  B.dataset.open = "0";
-  setInert(false);
-  if (S.lastFocus?.isConnected && S.lastFocus.getClientRects().length) S.lastFocus.focus({ preventScroll: true });
-  else $(`#board [data-card="${CSS.escape(shown)}"]`)?.focus();
+  const trigger = S.lastFocus;
+  S.lastFocus = null;
+  const target = B.dataset.view !== "board" ? null : trigger && trigger !== B && trigger.getClientRects().length ? trigger : rowOf(kind, shown);
+  keepStill(target, () => {
+    B.dataset.open = "0";
+    mounts.pane.hidden = true;
+    syncModal();
+    const group = target?.closest("details");
+    if (group) group.open = true;
+  });
+  if (!target) return;
+  target.focus({ preventScroll: true });
+  reveal(target);
+  S.placed = true;
+  // WHY: a fragment traversal can reset focus after popstate has run.
+  if (location.hash === "#recalls" || location.hash === "#check") requestAnimationFrame(() => {
+    if (mounts.pane.hidden && document.activeElement === B) target.focus({ preventScroll: true });
+  });
 }
 
-function setInert(on) {
-  BACKGROUND.forEach((s) => $(s)?.toggleAttribute("inert", on));
+function syncModal() {
+  const pane = mounts.pane;
+  const modal = !pane.hidden && !docked.matches;
+  for (const el of $$("header.bar, #check, #recalls, #ctl, #results, footer")) el.inert = modal;
+  if (modal) {
+    pane.setAttribute("role", "dialog");
+    pane.setAttribute("aria-modal", "true");
+    if (!pane.contains(document.activeElement)) pane.focus({ preventScroll: true });
+  } else {
+    pane.removeAttribute("role");
+    pane.removeAttribute("aria-modal");
+  }
 }
+
+docked.addEventListener("change", syncModal);
 
 function trapTab(e) {
-  const drawer = $("#drawer");
-  const stops = $$(STOPS, drawer);
+  const drawer = mounts.pane;
+  const stops = $$(STOPS, drawer).filter((el) => el.getClientRects().length);
   if (!stops.length) return;
   const here = document.activeElement;
   const inside = drawer.contains(here) && here !== drawer;
@@ -329,59 +499,34 @@ function trapTab(e) {
   }
 }
 
-const COPIED = { fix: (ctx) => (M.guardedClaim(ctx.fix?.detail.candidate_sql) ? "Guarded transaction copied." : "Tested candidate SQL copied."), raw: () => "Agent’s raw SQL copied.", link: () => "Link copied.", self: () => "SQL copied." };
-
-async function copyText(text, btn) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch (err) {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.append(ta);
-    ta.select();
-    const ok = document.execCommand("copy");
-    ta.remove();
-    if (!ok) {
-      toast(`Copy failed: ${err.message}`);
-      return;
-    }
-  }
-  btn.dataset.done = "1";
-  btn.innerHTML = `${ICON.check}<span>Copied</span>`;
-  toast(COPIED[btn.dataset.copy](S.ctx));
-}
-
-function copySource(kind) {
-  if (kind === "link") return location.href;
-  const fixSql = S.ctx.fix?.detail.candidate_sql;
-  const sql = kind === "fix" ? M.guardedClaim(fixSql) || fixSql : kind === "raw" ? fixSql : S.data.details.get(S.openId)?.candidate_sql;
-  return sql ? `${sql.trim()}\n` : null;
-}
-
 async function showResults(D) {
   if (S.reported === D) return;
   const el = $("#results");
-  el.innerHTML = `<p class="loading">Loading receipts…</p>`;
+  showState(el, "loading", "Loading evidence…");
   const sweeps = await reportOf(D);
   if (D !== S.data) return;
-  el.innerHTML = renderResults({ results: D.results, board: D.board, details: D.details, recalls: D.recalls, sweeps });
+  mount(el, { ...surfaceContext(D), sweeps }, Results.renderResults, Results.bindResults);
   S.reported = D;
 }
 
-function navigate(href) {
+async function navigate(href) {
   const to = new URL(href, location.href);
   const here = location.pathname + location.search + location.hash;
   const named = to.pathname + to.search + to.hash;
-  const target = cleanPath(to.pathname) === "/results" ? "/results" : named !== "/" ? named : B.dataset.view === "results" ? boardUrl() : here;
-  if (target !== here) history.pushState(null, "", target);
-  window.scrollTo(0, 0);
-  restore(readRoute());
+  const section = ["/", "/#check", "/#recalls"].includes(named);
+  const target = section ? boardUrl() + to.hash : named;
+  if (target !== here) pushRoute(target);
+  if (await restore(readRoute())) scrollToSection();
+}
+
+function scrollToSection() {
+  const anchor = ["#check", "#recalls"].includes(location.hash) && $(location.hash);
+  if (anchor) anchor.scrollIntoView();
+  else window.scrollTo(0, 0);
 }
 
 document.addEventListener("click", (e) => {
+  if (e.defaultPrevented) return;
   const nav = e.target.closest("[data-nav]");
   const plain = !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0;
   if (nav && plain && S.data) {
@@ -389,22 +534,6 @@ document.addEventListener("click", (e) => {
     navigate(nav.getAttribute("href"));
     return;
   }
-  const hold = e.target.closest("[data-hold]");
-  if (hold && plain) {
-    e.preventDefault();
-    return void openCompare(hold.dataset.hold);
-  }
-  const card = e.target.closest("[data-card]");
-  if (card) return void openCard(card.dataset.card);
-  if (e.target.closest("[data-close]") || e.target.id === "scrim") return void closeCard();
-  const cp = e.target.closest("[data-copy]");
-  if (cp) {
-    const text = copySource(cp.dataset.copy);
-    if (text) copyText(text, cp);
-    return;
-  }
-  const rt = e.target.closest("[data-recall]");
-  if (rt) return void go({ recall: Number(rt.dataset.recall), open: null, hold: null });
   const run = e.target.closest("[data-run-ticket]");
   if (run) {
     closeMenu();
@@ -414,24 +543,42 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeCard();
-  else if (e.key === "Tab" && B.dataset.open === "1") trapTab(e);
+  else if (e.key === "Tab" && mounts.pane.hasAttribute("aria-modal")) trapTab(e);
 });
-addEventListener("scroll", closeMenu, { passive: true });
-addEventListener("popstate", () => S.data && restore(readRoute()));
-addEventListener("hashchange", () => S.data && restore(readRoute()));
+addEventListener("scroll", positionMenu, { passive: true });
+addEventListener("resize", positionMenu);
+addEventListener("popstate", async ({ state }) => {
+  if (!S.data || !(await restore(readRoute()))) return;
+  if (state?.scrollY == null || S.placed) return;
+  const epoch = S.epoch;
+  requestAnimationFrame(() => {
+    if (S.epoch === epoch) window.scrollTo({ top: state.scrollY, behavior: "instant" });
+  });
+});
+
+function showState(root, state, message = "", retry) {
+  mount(root, { state, message, retry }, Results.renderState, Results.bindState);
+}
 
 async function boot() {
+  if (!["/", "/index.html", "/results"].includes(cleanPath(location.pathname))) {
+    document.title = "Page not found · Recall Notice";
+    B.dataset.view = "not-found";
+    $("footer")?.remove();
+    $$("#check, #ctl, #results").forEach((el) => (el.hidden = true));
+    $$(".views [aria-current]").forEach((el) => el.removeAttribute("aria-current"));
+    showState(boardRoot, "not-found");
+    B.dataset.ready = "1";
+    return;
+  }
   try {
-    S.data = await fetchLedger();
-    const { board } = S.data;
-    const mode = $("#mode");
-    mode.dataset.mode = board.mode;
-    const asOf = parseTime(board.as_of);
-    mode.lastChild.textContent = board.mode === "live" ? "Live AMP + Meko" : `Recorded AMP + Meko run · ${utcDay(board.as_of)} ${asOf ? asOf.getUTCFullYear() : ""}`;
-    await restore(readRoute());
+    showState(boardRoot, "loading", "Loading recalls…");
+    adopt(await fetchLedger());
+    await transition(readRoute());
+    if (location.hash === "#check" || location.hash === "#recalls") scrollToSection();
     B.dataset.ready = "1";
   } catch (err) {
-    $("#board").innerHTML = `<div class="error"><h2>Couldn’t load the board</h2><p>${esc(err.message)}</p></div>`;
+    showState(B.dataset.view === "results" ? mounts.results : boardRoot, "error", err.message);
     B.dataset.ready = "error";
   }
 }

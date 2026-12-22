@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import worker, { reconcile } from "./index.js";
 
@@ -46,14 +47,16 @@ test("recall and simulation are replays labelled recorded", async () => {
   assert.equal((await post("/api/simulate-post-recall", { ticket: "X", tool: "codex" })).status, 422);
 });
 
-test("never answers 500, even with a missing snapshot or a broken body", async () => {
+test("never answers 500, even with a missing snapshot or a broken body", async (t) => {
   const bad = await worker.fetch(new Request("https://demo.example/api/recalls", { method: "POST", body: "{not json" }), env());
   assert.equal(bad.status, 422);
   const fresh = await import(`./index.js?fresh=${Date.now()}`);
   const gone = await fresh.default.fetch(new Request("https://demo.example/api/board"), env(false));
   assert.equal(gone.status, 503);
+  const logged = t.mock.method(console, "error", () => {});
   const broken = await worker.fetch(new Request("https://demo.example/"), { ASSETS: { fetch: async () => { throw new Error("x"); } } });
   assert.equal(broken.status, 503);
+  assert.equal(logged.mock.callCount(), 1);
 });
 
 test("/ and /results both serve the single-page shell", async () => {
@@ -81,6 +84,49 @@ test("run targets come from the ticket catalog for a lesson's latest recall, not
 });
 
 const contract = JSON.parse(await readFile(new URL("../tests/api_contract.json", import.meta.url), "utf8"));
+
+test("check-sql agrees with the CLI and FastAPI on every shared case", async () => {
+  const cases = JSON.parse(execFileSync("uv", ["run", "--frozen", "python", "tests/test_check_sql_parity.py"], {
+    cwd: new URL("../", import.meta.url), encoding: "utf8",
+  }));
+  assert.ok(cases.length);
+  for (const { name, body, expected } of cases) {
+    const res = await post("/api/check-sql", body);
+    assert.equal(res.status, 200, name);
+    assert.equal(res.headers.get("cache-control"), "no-store", name);
+    assert.deepEqual(await res.json(), expected, name);
+  }
+});
+
+test("a lock on one known row clears, a cursor of any width holds, and only lab tables offer a rerun", async () => {
+  const check = async (sql) => {
+    const r = await (await post("/api/check-sql", { sql })).json();
+    return [r.verdict, r.lesson, r.can_verify];
+  };
+  assert.deepEqual(await check("BEGIN; SELECT balance_cents FROM bank_accounts WHERE account_id = $1 FOR UPDATE; UPDATE bank_accounts SET balance_cents = balance_cents - $2 WHERE account_id = $1; COMMIT;"), ["clear", null, false]);
+  for (const cursor of ["(issued_at, invoice_id) < ($2, $3)", "(org_id, issued_at, invoice_id) < ($1, $2, $3)", '("org_id", "issued_at", "invoice_id") < ($1, $2, $3)', "ROW(org_id, issued_at, invoice_id) < ROW($1, $2, $3)"]) {
+    assert.deepEqual(await check(`SELECT * FROM invoices WHERE ${cursor} LIMIT 100`), ["hold", "PAGE-9", false], cursor);
+  }
+  assert.deepEqual(await check("SELECT msg_id FROM email_outbox WHERE tenant_id = $1 LIMIT 100 FOR UPDATE"), ["hold", "HOOK-58", true]);
+  assert.deepEqual(await check("SELECT * FROM audit_events WHERE (occurred_at, event_id) < ($2, $3)"), ["hold", "PAGE-9", true]);
+});
+
+test("the Worker follows the exported usage rule, including a newly recalled lesson", async () => {
+  const updated = JSON.parse(snapText);
+  updated.results.recalls.push({ lesson_key: "FIN-88" });
+  const finance = updated.results.lessons.find((l) => l.lesson_key === "FIN-88");
+  finance.usage.requires = ["CUSTOM_COLUMN", "BILLABLE"];
+  finance.usage.forbids = ["ARCHIVED"];
+  const { handleApi } = await import("./index.js?custom-rule");
+  const check = async (sql) => {
+    const req = new Request("https://demo.example/api/check-sql", { method: "POST", body: JSON.stringify({ sql }) });
+    const res = await handleApi(req, { ASSETS: { fetch: async () => Response.json(updated) } });
+    return res.json();
+  };
+  assert.equal((await check("select custom_column, billable from t")).lesson, "FIN-88");
+  assert.equal((await check("select custom_column from t")).verdict, "clear");
+  assert.equal((await check("select custom_column, billable from archived")).verdict, "clear");
+});
 
 test("the Worker honours the shared API contract", async () => {
   const shellAndSnap = {

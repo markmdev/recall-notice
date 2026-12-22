@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test worker/worker.test.mjs web-tests/model.test.mjs web-tests/render.test.mjs",
-    "e2e": "node --test --test-concurrency=1 e2e/ui.test.mjs e2e/address.test.mjs e2e/live.test.mjs",
+    "test": "node --test worker/worker.test.mjs web-tests/*.test.mjs",
+    "e2e": "node --test --test-concurrency=1 e2e/ui.test.mjs e2e/address.test.mjs e2e/live.test.mjs e2e/check.test.mjs e2e/physics.test.mjs",
     "e2e:harness": "node --test e2e/harness.test.mjs"
   },
   "devDependencies": {

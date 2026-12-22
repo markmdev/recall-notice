@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<style>@media (prefers-color-scheme:dark){.dot{fill:#fff}}</style>
+<g id="mark">
+<path d="M16.2 7.6A9.6 9.6 0 1 1 6.69 18.54" fill="none" stroke="#D3261C" stroke-width="3.6" stroke-linecap="round"/>
+<path d="M16.6 2.4 9.6 7.6l7 5.2Z" fill="#D3261C" stroke="#D3261C" stroke-width="1.2" stroke-linejoin="round"/>
+<circle class="dot" cx="16.2" cy="17.2" r="3" fill="#0C0D10"/>
+</g>
+</svg>

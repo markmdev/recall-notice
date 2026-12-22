@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { BASE, open, rig, settle } from "./kit.mjs";
+import { BASE, checkCloseAtEnd, disclose, open, rig, settle, tally } from "./kit.mjs";
 import { freshLedger, knowledgeOnly, rejectedRun, sweepRows } from "../web-tests/fixtures.mjs";
 
 rig();
@@ -13,8 +13,6 @@ const REJECTED = "audit-94-claude_code-20261220T104827-b2bc";
 const UNSWEPT = "audit-88-claude_code-20261220T104826-63b1";
 const squash = (s) => s.replace(/\s+/g, " ").trim();
 const pageErrors = (problems) => problems.filter((p) => p.startsWith("pageerror"));
-const tally = (page) => page.evaluate(() => ["hold", "kept", "submit", "reject"].map((k) => Number(document.querySelector(`#board [data-count="${k}"]`)?.textContent ?? 0)).concat(Number(document.querySelector("#board .tally").dataset.total)));
-
 function gate() {
   const g = {};
   g.wait = new Promise((r) => (g.open = r));
@@ -22,14 +20,15 @@ function gate() {
   return g;
 }
 
-async function liveLedger(page, { run, later = [], made = [], reply = {} }) {
+async function liveLedger(page, { run, later = [], made = [], reply = {}, unlisted = null }) {
   const generated = new Map(made.map((d) => [d.card.decision_id, d]));
-  const s = { ran: false, posts: [], post: gate(), broken: null, hold: null };
+  const s = { ran: false, posts: [], post: gate(), broken: null, hold: null, mode: "live", unlisted };
   const hidden = (id) => !s.ran && later.includes(id);
   const arrived = () => (s.ran ? [...generated.values()] : []);
   await page.route("**/api/**", async (route) => {
     const req = route.request();
     const path = new URL(req.url()).pathname.split("/api/")[1];
+    if (path === "check-sql") return route.continue();
     if (req.method() === "POST") {
       s.posts.push(req.postDataJSON());
       await s.post.wait;
@@ -46,7 +45,8 @@ async function liveLedger(page, { run, later = [], made = [], reply = {} }) {
     if (path.startsWith("decisions/") && generated.has(id)) return route.fulfill({ json: generated.get(id) });
     const res = await route.fetch();
     const body = await res.json();
-    body.mode = "live";
+    body.mode = s.mode;
+    if (path === "results") body.recalls = body.recalls.filter((r) => r.lesson_key !== s.unlisted);
     if (path === "board") body.cards = body.cards.filter((c) => !hidden(c.decision_id)).concat(arrived().map((d) => d.card));
     const recall = /^recalls\/(\d+)$/.exec(path);
     if (recall) body.sweep = body.sweep.filter((r) => !hidden(r.decision_id)).concat(arrived().flatMap(sweepRows).filter((r) => r.recall_id === Number(recall[1])));
@@ -70,23 +70,24 @@ async function live(path, options, extra = {}) {
 describe("a live run", () => {
   test("a rejected run opens a receipt that says rejected, and the board and the report count it as a rejection", async () => {
     const rejected = rejectedRun(snap, { like: "audit-94-claude_code-20261207T131415-d1a5", id: REJECTED, decidedAt: "2026-12-20T10:48:27.000000+00:00" });
-        const { page, context, problems, ledger } = await live("/?recall=PAGE-9", { run: REJECTED, made: [rejected] });
-    assert.deepEqual(await tally(page), [8, 2, 0, 0, 10]);
+    const { page, context, problems, ledger } = await live("/?recall=PAGE-9", { run: REJECTED, made: [rejected] });
+    assert.deepEqual(await tally(page), [8, 2, 0, 0, 0, 10]);
     await start(page, /claude code on audit-94/i);
     ledger.post.open();
     await page.waitForFunction(() => document.body.dataset.open === "1");
-    const drawer = page.locator("#drawer");
-    assert.ok((await drawer.locator(".srcs").innerText()).includes(`Decision ${REJECTED}`));
+    const drawer = page.locator("#pane");
+    assert.ok((await (await disclose(page, "Lab setup")).innerText()).includes(`Decision ${REJECTED}`));
     assert.match(await drawer.locator(".dhead .state").innerText(), /^rejected$/i);
-    assert.match(await drawer.locator(".dhead .outcome").innerText(), /No applicable test · rejected at submission/i);
+    assert.match(await drawer.locator(".verdict .outcome").innerText(), /No applicable test · rejected at submission/i);
     assert.doesNotMatch(await drawer.locator(".dhead").innerText(), /approved/i);
     assert.doesNotMatch(await drawer.innerText(), /ended approved|stays approved|SQL that passes/i);
-    assert.match(squash(await drawer.innerText()), /Stored receipt: reject → reject\. Rejected at submission/);
+    assert.match(squash(await (await disclose(page, "Recall history")).innerText()), /Stored receipt: reject → reject\. Rejected at submission/);
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => document.body.dataset.open === "0");
-    assert.deepEqual(await tally(page), [8, 2, 0, 1, 11]);
-    assert.match(squash(await page.locator("#board [data-sum]").innerText()), /8 first holds · 2 passed the rerun · 1 rejected at submit = 11 decisions/i);
-    assert.equal(await page.locator(`#board .mtag.rej[data-card="${REJECTED}"]`).count(), 1);
+    assert.deepEqual(await tally(page), [8, 2, 0, 0, 1, 11]);
+    assert.equal(await page.locator(".rx-row[data-card]").count(), 11);
+    assert.deepEqual((await page.locator(".rx-gname").allTextContents()).map(squash), ["Hold · 8", "Passed the rerun · 2", "Rejected at submission · 1"]);
+    assert.equal(await page.locator(`.rx-group[data-group=reject] .rx-row[data-card="${REJECTED}"]`).count(), 1);
     await page.locator('.views a[href="/results"]').click();
     await page.locator("#results .sec").first().waitFor();
     const report = await page.locator("#results").innerText();
@@ -111,15 +112,15 @@ describe("a live run", () => {
     assert.doesNotMatch(toast, /was swept/);
     await page.waitForFunction(() => !document.querySelector("#run").disabled);
     assert.equal(await page.evaluate(() => document.body.dataset.open), "0");
-    assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), "/?recall=PAGE-9");
-    assert.deepEqual(await tally(page), [8, 2, 0, 0, 10]);
+    assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), "/");
+    assert.deepEqual(await tally(page), [8, 2, 0, 0, 0, 10]);
     await settle(page, problems, context);
   });
 
   for (const broken of ["board", "results", "recalls/2", `decisions/${LATE_CODEX}`]) {
     test(`when ${broken} fails after the run, the board stays usable and one reload shows the run`, async () => {
-      const { page, context, problems, ledger } = await live("/", { run: LATE_CODEX, later: [LATE_CODEX] });
-      assert.deepEqual(await tally(page), [5, 21, 1, 0, 27]);
+      const { page, context, problems, ledger } = await live("/?recall=HOOK-58", { run: LATE_CODEX, later: [LATE_CODEX] });
+      assert.deepEqual(await tally(page), [5, 9, 12, 1, 0, 27]);
       await start(page, /codex on mail-77/i);
       ledger.broken = (path) => path === broken;
       ledger.post.open();
@@ -133,17 +134,17 @@ describe("a live run", () => {
       await run.click();
       assert.equal(await page.locator("#opts .mi").count(), 4);
       await page.keyboard.press("Escape");
-      assert.deepEqual(await tally(page), [5, 21, 1, 0, 27]);
-      assert.equal(await page.locator("#board .rails .tag").count(), 5);
+      assert.deepEqual(await tally(page), [5, 9, 12, 1, 0, 27]);
+      assert.equal(await page.locator(".rx-group[data-group=hold] .rx-row").count(), 5);
 
       ledger.broken = null;
       await page.locator("#ctl [data-reload]").click();
       await page.waitForFunction(() => document.body.dataset.open === "1");
-      assert.equal(await page.evaluate(() => location.pathname + location.search), `/?open=${LATE_CODEX}`);
+      assert.equal(await page.evaluate(() => location.pathname + location.search), `/?recall=HOOK-58&open=${LATE_CODEX}`);
       assert.equal(await page.locator("#ctl .runmsg").count(), 0);
       await page.keyboard.press("Escape");
       await page.waitForFunction(() => document.body.dataset.open === "0");
-      assert.deepEqual(await tally(page), [6, 21, 1, 0, 28]);
+      assert.deepEqual(await tally(page), [6, 9, 12, 1, 0, 28]);
       assert.equal(ledger.posts.length, 1, "reloading the board started another run");
       assert.deepEqual(pageErrors(problems), []);
       await context.close();
@@ -151,49 +152,49 @@ describe("a live run", () => {
   }
 
   test("Copy guarded transaction still copies while the finished run's sweep is loading", async () => {
-    const { page, context, problems, ledger } = await live("/", { run: LATE_CODEX, later: [LATE_CODEX] });
+    const { page, context, problems, ledger } = await live("/?recall=HOOK-58", { run: LATE_CODEX, later: [LATE_CODEX] });
     await start(page, /codex on mail-77/i);
-    await page.locator('#board [data-card="codexmeko_t2_2"]').click();
+    await page.locator('#recalls [data-card="codexmeko_t2_2"]').click();
     await page.waitForFunction(() => document.body.dataset.open === "1");
     const sweep = gate();
     ledger.hold = (path, ran) => (ran && path === "recalls/2" ? sweep : null);
     ledger.post.open();
     await sweep.reached;
-    await page.locator('#drawer [data-copy="fix"]').click();
-    await page.locator('#drawer [data-copy="fix"][data-done="1"]').waitFor();
+    await page.locator('#pane [data-copy="fix"]').click();
+    await page.locator('#pane [data-copy="fix"][data-done="1"]').waitFor();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), GUARDED);
     sweep.open();
     await page.locator("#toast").filter({ hasText: "finished and was swept" }).waitFor();
-    assert.equal(await page.evaluate(() => location.search), "?open=codexmeko_t2_2");
+    assert.equal(await page.evaluate(() => location.search), "?recall=HOOK-58&open=codexmeko_t2_2");
     await settle(page, problems, context);
   });
 
   for (const kind of ["receipt", "compare"]) {
     test(`a ${kind} opened while the run was in flight keeps its place, scroll and focus when the board reloads`, async () => {
-      const { page, context, problems, ledger } = await live("/", { run: LATE_CODEX, later: [LATE_CODEX] });
+      const { page, context, problems, ledger } = await live("/?recall=HOOK-58", { run: LATE_CODEX, later: [LATE_CODEX] });
       await start(page, /codex on mail-77/i);
-      await page.locator('#board [data-card="codexmeko_t2_2"]').click();
+      await page.locator('#recalls [data-card="codexmeko_t2_2"]').click();
       await page.waitForFunction(() => document.body.dataset.open === "1");
       if (kind === "compare") {
-        await page.locator("#drawer a.cmplink").click();
-        await page.waitForFunction(() => document.querySelector("#drawer").dataset.kind === "compare");
+        await page.locator("#pane a.cmplink").click();
+        await page.waitForFunction(() => document.querySelector("#pane").dataset.kind === "compare");
       }
-      const scroller = page.locator("#drawer .dscroll, #drawer .cscroll");
+      const scroller = page.locator("#pane .dscroll, #pane .cscroll");
       await scroller.evaluate((el) => (el.scrollTop = 300));
-      await page.locator("#drawer .close").focus();
-      const place = () => page.evaluate(() => ({ url: location.pathname + location.search + location.hash, kind: document.querySelector("#drawer").dataset.kind, top: document.querySelector("#drawer .dscroll, #drawer .cscroll").scrollTop, focus: document.activeElement.className }));
+      await page.locator("#pane .close").focus();
+      const place = () => page.evaluate(() => ({ url: location.pathname + location.search + location.hash, kind: document.querySelector("#pane").dataset.kind, top: document.querySelector("#pane .dscroll, #pane .cscroll").scrollTop, focus: document.activeElement.className }));
       const before = await place();
       assert.equal(before.top, 300);
       ledger.post.open();
       await page.locator("#toast").filter({ hasText: "finished and was swept" }).waitFor();
-      await page.waitForFunction(() => document.querySelector("#board .tally").dataset.total === "28");
+      await page.waitForFunction(() => document.querySelector(".rx-head [data-total]").dataset.total === "28");
       assert.deepEqual(await place(), before, "the reload moved the reader");
       await settle(page, problems, context);
     });
   }
 
   test("a navigation still loading when the run returns is where the reader lands, not the new receipt", async () => {
-    const { page, context, problems, ledger } = await live("/", { run: LATE_CODEX, later: [LATE_CODEX] });
+    const { page, context, problems, ledger } = await live("/?recall=HOOK-58", { run: LATE_CODEX, later: [LATE_CODEX] });
     await start(page, /codex on mail-77/i);
     const page9 = gate();
     ledger.hold = (path, ran) => (!ran && path === "recalls/3" ? page9 : null);
@@ -202,29 +203,34 @@ describe("a live run", () => {
     ledger.post.open();
     await page.locator("#toast.on").waitFor();
     page9.open();
-    await page.waitForFunction(() => document.body.dataset.open === "1" && document.querySelector("#drawer").dataset.kind === "compare");
+    await page.waitForFunction(() => document.body.dataset.open === "1" && document.querySelector("#pane").dataset.kind === "compare");
     await page.waitForTimeout(400);
-    assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), "/?recall=PAGE-9#hold=AUDIT-88");
-    assert.match(await page.locator("#drawer .chead h2").innerText(), /AUDIT-88/);
-    assert.equal(await page.locator("#drawer").getAttribute("data-kind"), "compare");
+    assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), "/#hold=AUDIT-88");
+    assert.match(await page.locator("#pane .cintro h2").innerText(), /AUDIT-88/);
+    assert.equal(await page.locator("#pane").getAttribute("data-kind"), "compare");
     assert.deepEqual(pageErrors(problems), []);
     await settle(page, problems, context);
   });
 
-  test("on a 390 px phone a running agent's status takes its own row and the recall tabs keep their labels", async () => {
+  test("on a 390 px phone a running agent's status stays clear of the recall picker", async () => {
     let ledger;
-    const { page, context, problems } = await open("phone 390×844", "/", { setup: async (p) => (ledger = await liveLedger(p, { run: LATE_CODEX, later: [LATE_CODEX] })) });
+    const { page, context, problems } = await open("phone 390×844", "/?recall=HOOK-58", { setup: async (p) => (ledger = await liveLedger(p, { run: LATE_CODEX, later: [LATE_CODEX] })) });
     const measure = () =>
       page.evaluate(() => {
         const box = (el) => el.getBoundingClientRect();
         const run = box(document.querySelector("#run"));
-        const tabs = [...document.querySelectorAll("#ctl .rtab")].map((t) => {
-          const [r, no, name] = [box(t), box(t.querySelector(".no")), box(t.querySelector("b"))];
-          return { clipped: t.scrollWidth - t.clientWidth, labelsCollide: no.right > name.left + 0.5, nameOutside: name.right > r.right + 0.5, underRun: r.left < run.right && run.left < r.right && r.top < run.bottom && run.top < r.bottom };
-        });
-        return { tabs, runOutside: run.right > innerWidth || run.left < 0, sideways: document.documentElement.scrollWidth - innerWidth };
+        const picker = document.querySelector(".rx-pick select");
+        const r = box(picker);
+        return {
+          options: [...picker.options].map((o) => o.value),
+          selected: picker.value,
+          overlapsRun: r.left < run.right && run.left < r.right && r.top < run.bottom && run.top < r.bottom,
+          outside: Math.min(r.left, run.left) < 0 || Math.max(r.right, run.right) > innerWidth,
+          clipped: run.scrollWidth > run.clientWidth || run.scrollHeight > run.clientHeight,
+          sideways: document.documentElement.scrollWidth - innerWidth,
+        };
       });
-    const clean = { tabs: [0, 1].map(() => ({ clipped: 0, labelsCollide: false, nameOutside: false, underRun: false })), runOutside: false, sideways: 0 };
+    const clean = { options: ["3", "2"], selected: "2", overlapsRun: false, outside: false, clipped: false, sideways: 0 };
     assert.deepEqual(await measure(), clean, "idle");
     await page.locator("#run").tap();
     await page.locator("#opts .mi").filter({ hasText: /claude code on mail-77/i }).tap();
@@ -235,6 +241,68 @@ describe("a live run", () => {
     await page.waitForFunction(() => document.body.dataset.open === "1");
     await settle(page, problems, context);
   });
+});
+
+describe("Check on a live board", () => {
+  for (const pane of ["closed", "open"]) {
+    test(`SQL being typed while a run finishes keeps its text and its caret with the evidence pane ${pane}`, async () => {
+      const { page, context, problems, ledger } = await live("/?recall=HOOK-58", { run: LATE_CODEX, later: [LATE_CODEX] });
+      if (pane === "open") {
+        await page.locator('#recalls [data-card="codexmeko_t2_2"]').click();
+        await page.locator("#pane .dscroll").waitFor();
+      }
+      await start(page, /codex on mail-77/i);
+      await page.locator("#chk-sql").focus();
+      await page.keyboard.type("SELECT 789");
+      ledger.post.open();
+      await page.locator("#toast").filter({ hasText: "finished and was swept" }).waitFor();
+      await page.keyboard.type(" AS work_in_progress");
+      assert.equal(await page.locator("#chk-sql").inputValue(), "SELECT 789 AS work_in_progress");
+      assert.equal(await page.evaluate(() => document.body.dataset.open), pane === "open" ? "1" : "0");
+      assert.deepEqual(await tally(page), [6, 9, 12, 1, 0, 28]);
+      await settle(page, problems, context);
+    });
+  }
+
+  test("a lesson recalled after the page loaded is held, and the board picks the new recall up", async () => {
+    const { page, context, problems, ledger } = await live("/", { run: LATE_CODEX, unlisted: "PAGE-9" });
+    assert.deepEqual(await page.locator(".rx-item b").first().innerText(), "HOOK-58");
+    const card = page.locator("#check .chk-v");
+    await page.locator("#chk-sql").fill("SELECT 1");
+    await page.locator("[data-check]").click();
+    await page.locator('#check .chk-v[data-verdict="clear"]').waitFor();
+    ledger.unlisted = null;
+    await page.locator("#chk-sql").fill("SELECT event_id FROM audit_events WHERE (occurred_at,event_id) < ($2,$3)");
+    await page.locator("[data-check]").click();
+    await page.locator('#check .chk-v[data-verdict="hold"] [data-evidence]').waitFor();
+    assert.equal(await card.getAttribute("data-lesson"), "PAGE-9");
+    await page.waitForFunction(() => !document.querySelector("#check .chk-verdict").hasAttribute("aria-busy"));
+    assert.equal(await page.locator('.rx-item[data-recall="3"]').count(), 1);
+    await settle(page, problems, context);
+  });
+
+  test("a ledger that comes back recorded says so in the footer and stops offering runs", async () => {
+    const { page, context, problems, ledger } = await live("/?recall=HOOK-58", { run: LATE_CODEX, later: [LATE_CODEX] });
+    assert.match(await page.locator("#mode").innerText(), /Live AMP \+ Meko/);
+    await start(page, /codex on mail-77/i);
+    ledger.mode = "recorded";
+    ledger.post.open();
+    await page.locator("#toast").filter({ hasText: "finished and was swept" }).waitFor();
+    assert.match(await page.locator("#mode").innerText(), /Example data is a recorded run from 7 Dec 2026/);
+    assert.equal(await page.locator("#ctl").isVisible(), false);
+    await settle(page, problems, context);
+  });
+
+  for (const [width, height] of [[1440, 900], [1280, 800], [1180, 800]]) {
+    test(`the docked pane keeps Close under the bar at the end of the page, below the run controls, at ${width}×${height}`, async () => {
+      const { page, context, problems } = await live("/#recalls", { run: LATE_CODEX }, { viewport: { width, height } });
+      await page.locator("#recalls details").evaluateAll((els) => els.forEach((el) => (el.open = true)));
+      await page.locator(".rx-row[data-card]").first().click();
+      await page.locator("#pane .dscroll").waitFor();
+      await checkCloseAtEnd(page);
+      await settle(page, problems, context);
+    });
+  }
 });
 
 describe("a fresh live ledger", () => {
@@ -249,8 +317,8 @@ describe("a fresh live ledger", () => {
     const { page, context, problems } = await open("desktop 1440", "/", {
       setup: (p) => p.route("**/api/**", (route) => route.fulfill({ json: served[new URL(route.request().url()).pathname.split("/api/")[1]] })),
     });
-    assert.match(squash(await page.locator(".notice h1").innerText()), /^PAGE-9 recalled: /);
-    const board = squash(await page.locator("#board").innerText());
+    assert.match(squash(await page.locator(".rx-head h3").innerText()), /^PAGE-9 recalled: /);
+    const board = squash(await page.locator("#recalls").innerText());
     assert.match(board, /No decision has retrieved PAGE-9 yet/i);
     assert.doesNotMatch(board, /\bNaN\b|undefined|Infinity|couldn’t load|already approved/);
     await page.locator("#run").click();
@@ -263,12 +331,13 @@ describe("a fresh live ledger", () => {
 describe("a knowledge-only read", () => {
   test("a hold matched only through knowledge chunks opens its receipt and its comparison from a cold link", async () => {
     const kb = knowledgeOnly(snap.decisions[LATE_CODEX], "HOOK-58");
-    const { page, context, problems } = await open("desktop 1440", `/?open=${LATE_CODEX}`, { setup: (p) => p.route(`**/api/decisions/${LATE_CODEX}`, (route) => route.fulfill({ json: kb })) });
-    const drawer = page.locator("#drawer");
-    assert.match(squash(await drawer.locator(".onesent").innerText()), /Codex retrieved HOOK-58 as knowledge chunk 3eb0df4b/);
+    const { page, context, problems } = await open("desktop 1440", `/?recall=HOOK-58&open=${LATE_CODEX}`, { setup: (p) => p.route(`**/api/decisions/${LATE_CODEX}`, (route) => route.fulfill({ json: kb })) });
+    const drawer = page.locator("#pane");
+    const read = await disclose(page, "What the agent read");
+    assert.match(squash(await read.innerText()), /Codex.*retrieved HOOK-58 as knowledge chunk 3eb0df4b/);
     assert.doesNotMatch(await drawer.innerText(), /undefined|read the corrected lesson/);
     await drawer.locator("a.cmplink").click();
-    await page.waitForFunction(() => document.querySelector("#drawer").dataset.kind === "compare");
+    await page.waitForFunction(() => document.querySelector("#pane").dataset.kind === "compare");
     const fail = drawer.locator(".cmp > .cp.fail");
     assert.match(squash(await fail.innerText()), /knowledge chunk 3eb0df4b at rank 0, rerank 0\.968[\s\S]*no memory row[\s\S]*300 ?of 600 sends duplicated[\s\S]*verification #42/i);
     assert.equal(await fail.locator("pre").innerText(), kb.candidate_sql.replace(/\s+$/, ""));
@@ -276,25 +345,43 @@ describe("a knowledge-only read", () => {
     await page.reload();
     await page.waitForSelector("body[data-ready]");
     assert.equal(await page.evaluate(() => document.body.dataset.ready), "1");
-    assert.equal(await page.locator("#drawer").getAttribute("data-kind"), "compare");
+    assert.equal(await page.locator("#pane").getAttribute("data-kind"), "compare");
     await settle(page, problems, context);
   });
 });
 
 describe("keyboard focus", () => {
-  test("Enter on a recall tab keeps focus on that tab", async () => {
+  test("Enter on a recall keeps focus on the selected item", async () => {
     const { page, context, problems } = await open("desktop 1440", "/");
-    await page.locator("[data-recall]").filter({ hasText: "PAGE-9" }).focus();
+    await page.locator(".rx-item[data-recall]").filter({ hasText: "HOOK-58" }).focus();
     await page.keyboard.press("Enter");
-    await page.locator(".notice h1").filter({ hasText: "PAGE-9 recalled" }).waitFor();
-    assert.equal(await page.evaluate(() => document.activeElement.querySelector("b")?.textContent), "PAGE-9");
-    assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-pressed")), "true");
+    await page.locator(".rx-head h3").filter({ hasText: "HOOK-58 recalled" }).waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement.querySelector("b")?.textContent), "HOOK-58");
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-current")), "true");
     await page.keyboard.press("Tab");
-    assert.equal(await page.evaluate(() => document.activeElement.closest("#ctl")), null, "Tab went back into the recall tabs");
+    assert.equal(await page.evaluate(() => document.activeElement.matches(".rx-compare")), true, "Tab did not enter the decision table");
     await settle(page, problems, context);
   });
 
-  test("Escape on a receipt opened from the report puts focus on that decision's tag, scrolled into view", async () => {
+  test("Escape after switching rows in the docked table focuses the last row opened, still in view", async () => {
+    const { page, context, problems } = await open("desktop 1440", "/?recall=HOOK-58#recalls", { viewport: { width: 1440, height: 800 } });
+    await page.locator(".rx-group[data-group=na] > summary").click();
+    await page.locator(".rx-group[data-group=hold] .rx-row").first().click();
+    await page.locator("#pane .dscroll").waitFor();
+    const last = page.locator(".rx-group[data-group=na] .rx-row").last();
+    await last.scrollIntoViewIfNeeded();
+    const before = await last.boundingBox();
+    await last.click();
+    await page.locator(`#pane[data-shown="${await last.getAttribute("data-card")}"]`).waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.body.dataset.open === "0" && document.activeElement.matches(".rx-row"));
+    assert.ok(await last.evaluate((el) => el === document.activeElement));
+    const after = await last.boundingBox();
+    assert.ok(Math.abs(after.y - before.y) <= 2, `the row moved from ${before.y} to ${after.y} px`);
+    await settle(page, problems, context);
+  });
+
+  test("Escape on a receipt opened from the report puts focus on that decision's row, scrolled into view", async () => {
     const { page, context, problems } = await open("desktop 1440", "/results");
     await page.locator("#results .sec").first().waitFor();
     const last = page.locator("#results a.rlink").last();

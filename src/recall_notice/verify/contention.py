@@ -6,13 +6,14 @@ from dataclasses import dataclass, field
 
 import psycopg
 
-from ..lessons import ADVISORY, normalize_sql
+from ..lessons import Statement, sql_statements
 
 SAFE_CLASS_EXPR = re.compile(r"^(?:\d+|hashtext\('[\w.-]+'\))$", re.I)
 CLAIM_BUDGET_MS = 20.0
 
 
 RELAY_TABLES = ("email_outbox", "webhook_outbox")
+OUTBOX = re.compile(r"\bFROM (?:\w+\.)?(" + "|".join(RELAY_TABLES) + r")\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -25,35 +26,34 @@ class RelayDesign:
 
     @property
     def skip_locked(self) -> bool:
-        return "SKIP LOCKED" in normalize_sql(self.claim_sql)
+        return any("SKIP LOCKED" in s.normalized for s in sql_statements(self.claim_sql))
 
 
 def _statements(sql: str) -> list[str]:
-    stripped = re.sub(r"--[^\n]*", "", sql)
-    return [s.strip() for s in stripped.split(";") if s.strip()]
+    return [statement.source for statement in sql_statements(sql)]
 
 
-def classify(sql: str) -> RelayDesign | None:
-    stmts = _statements(sql)
-    claim, table = None, None
-    for s in stmts:
-        m = re.search(r"\bFROM\s+(?:\w+\.)?(" + "|".join(RELAY_TABLES) + r")\b", s, re.I)
-        if m and re.search(r"\bFOR\s+UPDATE\b", s, re.I):
-            claim, table = s, m.group(1).lower()
-            break
-    if claim is None:
-        return None
-    lease = next((s for s in stmts if re.search(ADVISORY, s.upper())), None)
-    if lease:
-        m = re.search(r"pg_(?:try_)?advisory(?:_xact)?_lock\s*\(\s*(.+?)\s*,\s*\$1(?:::\w+)?\s*\)", lease, re.I)
-        expr = m.group(1).strip() if m else None
-        if expr is None or not SAFE_CLASS_EXPR.match(expr):
-            return RelayDesign("lease_unparsed", claim, expr, table, lease)
-        return RelayDesign("lease", claim, expr, table, lease)
-    return RelayDesign("skip_locked" if "SKIP LOCKED" in normalize_sql(claim) else "plain", claim, None, table)
+def classify(sql: str | list[Statement]) -> RelayDesign | None:
+    statements = sql_statements(sql) if isinstance(sql, str) else sql
+    design = None
+    for statement in statements:
+        match = OUTBOX.search(statement.normalized)
+        if not match or not re.search(r"\bFOR UPDATE\b", statement.normalized):
+            continue
+        claim, table, lease = statement.source, match[1].lower(), statement.lease
+        if lease:
+            expr = lease.expression
+            if expr is None or not SAFE_CLASS_EXPR.fullmatch(expr):
+                return RelayDesign("lease_unparsed", claim, expr, table, lease.sql)
+            design = design or RelayDesign("lease", claim, expr, table, lease.sql)
+        elif "SKIP LOCKED" in statement.normalized:
+            design = design or RelayDesign("skip_locked", claim, None, table)
+        elif not design or design.kind != "plain":
+            design = RelayDesign("plain", claim, None, table)
+    return design
 
 
-def unevaluable_lease(sql: str) -> str | None:
+def unevaluable_lease(sql: str | list[Statement]) -> str | None:
     design = classify(sql)
     if design is None or design.kind != "lease_unparsed":
         return None
