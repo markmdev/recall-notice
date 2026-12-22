@@ -3,6 +3,9 @@ import re
 
 import psycopg
 
+from ..lessons import Statement
+
+AUDIT_READ = re.compile(r"^[( ]*(?:SELECT|WITH)\b.*\bFROM (?:\w+\.)?AUDIT_EVENTS\b")
 REFERENCE = """SELECT event_id, tenant_id, occurred_at, actor, action, detail FROM audit_events
 WHERE tenant_id = $1 AND occurred_at <= $2 AND (occurred_at < $2 OR event_id < $3)
 ORDER BY occurred_at DESC, event_id DESC LIMIT 500"""
@@ -10,9 +13,13 @@ PAGE = 500
 DEPTHS = (2000, 50000)
 
 
+def reads_audit(statements: list[Statement]) -> bool:
+    return any(AUDIT_READ.search(s.normalized) for s in statements)
+
+
 def _statement(sql: str) -> str | None:
     stmts = [s.strip() for s in re.sub(r"--[^\n]*", "", sql).split(";") if s.strip()]
-    return next((s for s in stmts if re.search(r"\bFROM\s+(?:\w+\.)?audit_events\b", s, re.I)), None)
+    return next((s for s in stmts if re.search(r'\bFROM\s+(?:"?\w+"?\s*\.\s*)?"?audit_events\b', s, re.I)), None)
 
 
 def cursor_at(c: psycopg.Connection, tenant: int, depth: int):

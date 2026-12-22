@@ -283,9 +283,11 @@ export function chunkVersion(results, details, lessonKey, itemId) {
   return { version, current: version === current, firstSeen: seen[0] };
 }
 
+export const defaultRecall = (recalls) => recalls.at(-1);
+
 export function boardPath(recalls, { recall = null, open = null, hold = null } = {}) {
   const q = new URLSearchParams();
-  if (recall && recall !== recalls[0]) q.set("recall", recall.lesson_key);
+  if (recall && recall !== defaultRecall(recalls)) q.set("recall", recall.lesson_key);
   if (open) q.set("open", open);
   const search = q.toString();
   return `/${search ? `?${search}` : ""}${hold ? `#hold=${encodeURIComponent(hold)}` : ""}`;

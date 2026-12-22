@@ -1,22 +1,55 @@
 import json
+import re
 import shutil
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from . import config, meko, recall, rerun, runner, snapshot, store
-from .models import Board, DecisionDetail, Results
+from .cli import check_sql, recalled_lessons
+from .models import Board, DecisionDetail
 from .tickets import TICKETS
 
 LESSONS = Path(__file__).resolve().parents[2] / "lessons"
 WEB = Path(__file__).resolve().parents[2] / "web-data"
 TICKET_LESSON = {"MAIL-77": "HOOK-58", "HOOK-61": "HOOK-58", "AUDIT-88": "PAGE-9", "AUDIT-94": "PAGE-9"}
 TOOLS = ("claude_code", "codex")
+
+
+class CheckSqlBody(BaseModel):
+    sql: str
+    lesson: str | None = None
+
+
+async def check_sql_body(request: Request) -> CheckSqlBody:
+    media = request.headers.get("content-type", "").strip()
+    # WHY: fetch assigns text/plain;charset=UTF-8 to a string body with no explicit headers.
+    if not re.fullmatch(r'(?:application/json|(?:application/json|text/plain)\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))', media, re.I):
+        raise HTTPException(422, "expected application/json", headers={"cache-control": "no-store"})
+    try:
+        return CheckSqlBody.model_validate_json(await request.body())
+    except ValidationError as exc:
+        raise HTTPException(422, "body must be a JSON object with a sql string and optional lesson string",
+                            headers={"cache-control": "no-store"}) from exc
+
+
+class CheckSqlResponse(BaseModel):
+    mode: str
+    verdict: Literal["hold", "clear", "cant_check"]
+    lesson: str | None
+    test: str | None
+    reason: str
+    message: str | None = None
+    relied_on_recalled_premise: bool
+    can_verify: bool
+    held_at_submission: bool = False
 
 
 class RecallBody(BaseModel):
@@ -144,9 +177,20 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
             raise HTTPException(404, "no such decision")
         return d
 
-    @app.get("/api/results", response_model=Results)
+    @app.get("/api/results", response_model=snapshot.ExportedResults)
     def results():
         return src.snap()["results"]
+
+    @app.post("/api/check-sql", response_model=CheckSqlResponse, response_model_exclude_unset=True,
+              openapi_extra={"requestBody": {"required": True, "content": {
+                  "application/json": {"schema": CheckSqlBody.model_json_schema()}}}})
+    def post_check_sql(response: Response, body: CheckSqlBody = Depends(check_sql_body)):
+        response.headers["cache-control"] = "no-store"
+        recalled = recalled_lessons(src.snap()["results"])
+        try:
+            return {"mode": src.mode, **check_sql(body.sql, body.lesson, recalled=recalled)}
+        except ValueError as exc:
+            raise HTTPException(422, str(exc), headers={"cache-control": "no-store"}) from exc
 
     @app.get("/api/recalls/{recall_id}", response_model=SweepResponse)
     def get_recall(recall_id: int):
@@ -224,6 +268,12 @@ def create_app(snapshot_path: Path | None = None, settings=None, run_root: Path 
         @app.get("/results/", include_in_schema=False)
         def page():
             return FileResponse(index, headers={"cache-control": "no-cache"})
+
+        @app.exception_handler(404)
+        async def not_found(request: Request, exc: HTTPException):
+            if request.method not in ("GET", "HEAD") or request.url.path.startswith("/api/"):
+                return await http_exception_handler(request, exc)
+            return FileResponse(index, status_code=404, headers={"cache-control": "no-cache"})
 
         app.mount("/", StaticFiles(directory=web_root), name="web")
 

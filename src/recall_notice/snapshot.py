@@ -1,10 +1,30 @@
 import json
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .lessons import CATALOG, SQL_INPUT, UsageTest
 from .models import (Board, Card, DecisionDetail, LessonOut, LessonRead, LineageRow, PrecisionRow, RecallOut, RerunReceipt,
                      Results, SelfLearningCheck, Snapshot, SweepSummary, Verification)
 from .selflearning import summarize_status
+
+
+class ExportedLesson(LessonOut):
+    usage: UsageTest
+    verifier: str | None
+
+
+class ExportedResults(Results):
+    sql_input: str
+    lessons: list[ExportedLesson]
+
+
+def export_rules(snap: dict) -> dict:
+    snap["results"]["sql_input"] = SQL_INPUT
+    for lesson in snap["results"]["lessons"]:
+        spec = CATALOG[lesson["lesson_key"]]
+        lesson.update(usage=asdict(spec.usage), verifier=spec.verifier)
+    return snap
 
 
 def _iso(v) -> str | None:
@@ -157,7 +177,7 @@ def build(store, mode: str = "recorded", datapack_id: str | None = None) -> dict
                     source={"ledger": "Meko AMP Postgres (schema recall)", "datapack_id": datapack_id,
                             "verifier_engine": yb, "note": "Recorded from the AMP ledger; every number is a stored row."},
                     board=Board(mode=mode, as_of=now, cards=cards, counts=counts), results=results, decisions=details)
-    return snap.model_dump(mode="json")
+    return export_rules(snap.model_dump(mode="json"))
 
 
 def write(snap: dict, path: Path):
@@ -168,4 +188,4 @@ def write(snap: dict, path: Path):
 def load(path: Path) -> dict:
     snap = json.loads(path.read_text())
     Snapshot.model_validate(snap)
-    return snap
+    return export_rules(snap)

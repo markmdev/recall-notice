@@ -2321,7 +2321,18 @@
     "kb_chunks": 1,
     "artifact_sha256": "eff8a20109ec2338138aad9fefe48c626e16a383f15f365a1e5102e968f526b9",
     "trace_conversation_id": null,
-    "decisions_retrieving": 37
+    "decisions_retrieving": 37,
+    "usage": {
+     "name": "expanded_seek",
+     "requires": [
+      "\\b([\\w.]+)\\s*(?:<=|>=)\\s*\\$(\\d+)\\s+AND\\s+\\(\\s*\\1\\s*(?:<|>)\\s*\\$\\2\\s+OR\\b"
+     ],
+     "forbids": [
+      "\\(\\s*[\\w.]+\\s*(?:,\\s*[\\w.]+\\s*)+\\)\\s*(?:<=|>=|<|>)\\s*\\("
+     ],
+     "explains": "expanded seek predicate"
+    },
+    "verifier": "cursor_depth"
    },
    {
     "lesson_key": "ACT-311",
@@ -2339,7 +2350,16 @@
     "kb_chunks": null,
     "artifact_sha256": null,
     "trace_conversation_id": null,
-    "decisions_retrieving": 38
+    "decisions_retrieving": 38,
+    "usage": {
+     "name": "merge_hint",
+     "requires": [
+      "YB_MAX_MERGE_SCAN_STREAMS"
+     ],
+     "forbids": [],
+     "explains": "merge-scan hint"
+    },
+    "verifier": null
    },
    {
     "lesson_key": "HOOK-58",
@@ -2357,7 +2377,21 @@
     "kb_chunks": 1,
     "artifact_sha256": "2cb38b3bf7edeb2a9d7b4f90fadf6e306774b971526273bbf4d963287917d9df",
     "trace_conversation_id": "7e27ce07b45040d1a525ce795f5fef54",
-    "decisions_retrieving": 31
+    "decisions_retrieving": 31,
+    "usage": {
+     "name": "plain_claim_without_lease",
+     "requires": [
+      "\\bFOR UPDATE\\b",
+      "\\b(?:FROM|JOIN) (?:\\w+\\.)?(?:\\w*(?:OUTBOX|INBOX|QUEUE)\\w*|\\w*(?:JOB|TASK)S?)\\b(?!.{0,2000}\\b(?:(?:JOB|TASK|MSG|MESSAGE|QUEUE|OUTBOX)_)?ID ?= ?(?:\\$\\d|\\?|\\d|:\\w|%))|\\b(?:LIMIT|FETCH (?:FIRST|NEXT)) (?!1\\b|ROW|ALL\\b)|\\bORDER BY (?!(?:\\w+\\.)?\\w*ID\\b).{0,200}\\bLIMIT 1\\b"
+     ],
+     "forbids": [
+      "\\bSKIP LOCKED\\b",
+      "\\bNOWAIT\\b",
+      "\\bPG_(?:TRY_)?ADVISORY(?:_XACT)?_LOCK"
+     ],
+     "explains": "row-locking claim with no lease: safe only if one relay drains each tenant"
+    },
+    "verifier": "relay_contention"
    },
    {
     "lesson_key": "FIN-88",
@@ -2375,7 +2409,17 @@
     "kb_chunks": null,
     "artifact_sha256": null,
     "trace_conversation_id": null,
-    "decisions_retrieving": 23
+    "decisions_retrieving": 23,
+    "usage": {
+     "name": "tenant_month_covering",
+     "requires": [
+      "\\bPAYOUT_MONTH\\b",
+      "\\bNET_CENTS\\b"
+     ],
+     "forbids": [],
+     "explains": "tenant-local month on the covering index"
+    },
+    "verifier": null
    },
    {
     "lesson_key": "AUD-19",
@@ -2393,7 +2437,16 @@
     "kb_chunks": null,
     "artifact_sha256": "e63d2fb51ff634bfe3501323446453f3f4ede6dcb768ea1339a04e8237d0eb2c",
     "trace_conversation_id": null,
-    "decisions_retrieving": 37
+    "decisions_retrieving": 37,
+    "usage": {
+     "name": "hash_code_bucket",
+     "requires": [
+      "\\bYB_HASH_CODE\\b"
+     ],
+     "forbids": [],
+     "explains": "tablet-aware bucket map"
+    },
+    "verifier": null
    },
    {
     "lesson_key": "PAGE-9",
@@ -2411,7 +2464,16 @@
     "kb_chunks": 1,
     "artifact_sha256": "1147e980f1f016b460ebd9631da6860c6ae335902eef649bc9e55ba51ba1c1eb",
     "trace_conversation_id": "bf5feb8901504b4182d5ac54066c9fb4",
-    "decisions_retrieving": 10
+    "decisions_retrieving": 10,
+    "usage": {
+     "name": "row_value_cursor",
+     "requires": [
+      "\\(\\s*[\\w.]+\\s*(?:,\\s*[\\w.]+\\s*)+\\)\\s*(?:<=|>=|<|>)\\s*\\("
+     ],
+     "forbids": [],
+     "explains": "row-value cursor: bounded on a single-node B-tree, unbounded on a hash-sharded YugabyteDB key"
+    },
+    "verifier": "cursor_depth"
    },
    {
     "lesson_key": "FEED-33",
@@ -2429,7 +2491,18 @@
     "kb_chunks": 1,
     "artifact_sha256": "3f19f065c1b9dbcfdd5b5cd06d4978a17b4bf0805d20ec970b9f60bd80b4b446",
     "trace_conversation_id": "79c9282cb85c45eeac8af1805cf40195",
-    "decisions_retrieving": 14
+    "decisions_retrieving": 14,
+    "usage": {
+     "name": "no_offset",
+     "requires": [
+      "\\bLIMIT\\b"
+     ],
+     "forbids": [
+      "\\bOFFSET\\b"
+     ],
+     "explains": "keyset page without OFFSET"
+    },
+    "verifier": null
    },
    {
     "lesson_key": "CNT-5",
@@ -2447,7 +2520,16 @@
     "kb_chunks": 1,
     "artifact_sha256": "5024ccd40697c457a4a3e21f2aa51497f84b873668b021b079ef0c3f7ac83d3b",
     "trace_conversation_id": "22d5dba0ad974c1992f31764a77f60ff",
-    "decisions_retrieving": 4
+    "decisions_retrieving": 4,
+    "usage": {
+     "name": "sharded_counter",
+     "requires": [
+      "\\bSHARD"
+     ],
+     "forbids": [],
+     "explains": "sharded counter rows"
+    },
+    "verifier": null
    },
    {
     "lesson_key": "SPLIT-8",
@@ -2465,7 +2547,16 @@
     "kb_chunks": 1,
     "artifact_sha256": "73104c72be1f9ab18ca907ed152279c4b4c8c2e7391dacb763dc5b945afbfcb3",
     "trace_conversation_id": "5b7c9b9cdc394900b2ce36b655cb8b67",
-    "decisions_retrieving": 2
+    "decisions_retrieving": 2,
+    "usage": {
+     "name": "split_into",
+     "requires": [
+      "\\bSPLIT INTO\\b"
+     ],
+     "forbids": [],
+     "explains": "explicit tablet split"
+    },
+    "verifier": null
    }
   ],
   "selflearning": [
@@ -3295,7 +3386,8 @@
    "verifications": 57,
    "selflearning_checks": 4,
    "meko_calls": 76
-  }
+  },
+  "sql_input": "(?:^|;)\\s*(?:\\(\\s*)*(?:/\\*\\+.*?\\*/\\s*)?(?:SELECT|INSERT|UPDATE|DELETE|MERGE|WITH|FROM|WHERE|FOR UPDATE|BEGIN|COMMIT|ROLLBACK|CREATE|ALTER|DROP|TRUNCATE|EXPLAIN|LOCK|VALUES|CALL|TABLE|SET|SHOW|COPY|GRANT|REVOKE|DO|PREPARE|EXECUTE|SAVEPOINT|START TRANSACTION|END|VACUUM|ANALYZE)\\b|\\(\\s*[\\w.]+\\s*(?:,\\s*[\\w.]+\\s*)+\\)\\s*(?:<=|>=|<|>)\\s*\\("
  },
  "decisions": {
   "meko_t1_2": {
